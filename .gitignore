@@ -9,5 +9,7 @@ build/
 *.aab
 *.keystore
 *.jks
+keystore/
+keystore.properties
 mediaservicecore/.git/
 mediaservicecore/SharedModules/.git/
