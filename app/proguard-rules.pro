@@ -1,0 +1,14 @@
+# MediaServiceCore / SmartTube
+-keep class com.liskovsoft.** { *; }
+-dontwarn com.liskovsoft.**
+-keep class com.eclipsesource.v8.** { *; }
+-dontwarn com.eclipsesource.v8.**
+-keep class org.chromium.net.** { *; }
+-dontwarn org.chromium.net.**
+-keep class retrofit2.** { *; }
+-dontwarn retrofit2.**
+-keep class com.google.gson.** { *; }
+-keepattributes Signature, *Annotation*, EnclosingMethod, InnerClasses
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn java.lang.invoke.**

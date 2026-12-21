@@ -1,0 +1,488 @@
+package app.velotube.android.data
+
+import android.util.Log
+import com.liskovsoft.mediaserviceinterfaces.ServiceManager
+import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItem
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo
+import com.liskovsoft.mediaserviceinterfaces.data.SponsorSegment
+import com.liskovsoft.mediaserviceinterfaces.oauth.Account
+import com.liskovsoft.mediaserviceinterfaces.oauth.SignInCode
+import com.liskovsoft.youtubeapi.service.YouTubeServiceManager
+import io.reactivex.disposables.Disposable
+import io.reactivex.schedulers.Schedulers
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+enum class HomeCategory(val label: String) {
+    HOME("For you"),
+    TRENDING("Trending"),
+    MUSIC("Music"),
+    GAMING("Gaming"),
+    NEWS("News"),
+    SPORTS("Sports"),
+    LIVE("Live"),
+}
+
+class YouTubeRepository(private val preferencesStore: PreferencesStore) {
+    private val service: ServiceManager by lazy { YouTubeServiceManager.instance() }
+
+    private fun MediaItem.toVideoCard(): VideoCard {
+        val rawTitle = title.orEmpty().ifBlank { "Untitled" }
+        val authorName = author.orEmpty().ifBlank {
+            secondTitle?.toString()?.substringBefore(" • ").orEmpty()
+        }
+        val subtitleText = secondTitle?.toString().orEmpty().ifBlank { authorName }
+        return VideoCard(
+            id = videoId ?: playlistId ?: channelId ?: id.toString(),
+            title = rawTitle,
+            channelName = authorName,
+            channelId = channelId,
+            subtitle = subtitleText,
+            thumbnailUrl = cardImageUrl ?: backgroundImageUrl,
+            durationMs = durationMs,
+            badgeText = badgeText,
+            isLive = isLive,
+            isShorts = isShorts,
+            isChannel = type == MediaItem.TYPE_CHANNEL,
+            isPlaylist = type == MediaItem.TYPE_PLAYLIST,
+            percentWatched = percentWatched,
+            playlistId = playlistId,
+            rawItem = this,
+        )
+    }
+
+    private fun List<MediaGroup>?.toFeedSections(): List<FeedSection> {
+        if (this.isNullOrEmpty()) return emptyList()
+        return mapNotNull { group ->
+            val items = group.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                ?.filter { it.id.isNotBlank() }
+                .orEmpty()
+            if (items.isEmpty()) null
+            else FeedSection(
+                title = group.title.orEmpty(),
+                items = items,
+                rawGroup = group,
+            )
+        }
+    }
+
+    private fun MediaGroup?.toSingleSection(fallbackTitle: String = ""): FeedSection? {
+        if (this == null) return null
+        val items = mediaItems
+            ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+            ?.filter { it.id.isNotBlank() }
+            .orEmpty()
+        if (items.isEmpty()) return null
+        return FeedSection(
+            title = title?.takeIf { it.isNotBlank() } ?: fallbackTitle,
+            items = items,
+            rawGroup = this,
+        )
+    }
+
+    private suspend fun applyDeArrowIfEnabled(sections: List<FeedSection>): List<FeedSection> {
+        if (!preferencesStore.state.value.deArrowEnabled) return sections
+        val videoIds = sections.flatMap { it.items }
+            .filter { !it.isChannel && !it.isPlaylist && it.id.length in 6..16 }
+            .map { it.id }
+            .distinct()
+            .take(30)
+        if (videoIds.isEmpty()) return sections
+
+        return runCatching {
+            val overrides = mutableMapOf<String, Pair<String?, String?>>()
+            service.mediaItemService.getDeArrowDataObserve(videoIds)
+                .blockingIterable()
+                .forEach { data ->
+                    if (data?.videoId != null) {
+                        overrides[data.videoId] = data.title to data.thumbnailUrl
+                    }
+                }
+            if (overrides.isEmpty()) return sections
+            sections.map { section ->
+                section.copy(
+                    items = section.items.map { item ->
+                        val ov = overrides[item.id] ?: return@map item
+                        item.copy(
+                            title = ov.first?.takeIf { it.isNotBlank() } ?: item.title,
+                            thumbnailUrl = ov.second?.takeIf { it.isNotBlank() } ?: item.thumbnailUrl,
+                        )
+                    }
+                )
+            }
+        }.getOrElse { sections }
+    }
+
+    suspend fun loadHome(category: HomeCategory): List<FeedSection> = withContext(Dispatchers.IO) {
+        val raw = when (category) {
+            HomeCategory.HOME -> service.contentService.homeObserve.blockingFirst(emptyList())
+            HomeCategory.TRENDING -> service.contentService.trendingObserve.blockingFirst(emptyList())
+            HomeCategory.MUSIC -> service.contentService.musicObserve.blockingFirst(emptyList())
+            HomeCategory.GAMING -> service.contentService.gamingObserve.blockingFirst(emptyList())
+            HomeCategory.NEWS -> service.contentService.newsObserve.blockingFirst(emptyList())
+            HomeCategory.SPORTS -> service.contentService.sportsObserve.blockingFirst(emptyList())
+            HomeCategory.LIVE -> service.contentService.liveObserve.blockingFirst(emptyList())
+        }
+        val sections = raw.toFeedSections()
+        applyDeArrowIfEnabled(sections)
+    }
+
+    suspend fun continueGroup(group: MediaGroup): FeedSection? = withContext(Dispatchers.IO) {
+        runCatching {
+            service.contentService.continueGroup(group).toSingleSection(group.title.orEmpty())
+        }.getOrNull()
+    }
+
+    suspend fun loadShorts(): List<VideoCard> = withContext(Dispatchers.IO) {
+        runCatching {
+            service.contentService.shortsObserve.blockingFirst()
+                ?.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                ?.filter { it.id.isNotBlank() && !it.isChannel && !it.isPlaylist }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun loadSubscriptions(): Pair<List<VideoCard>, List<FeedSection>> = withContext(Dispatchers.IO) {
+        val channels = runCatching {
+            service.contentService.subscribedChannelsObserve.blockingFirst()
+                ?.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+
+        val feedSection = runCatching {
+            service.contentService.subscriptionsObserve.blockingFirst().toSingleSection("Latest")
+        }.getOrNull()
+
+        channels to listOfNotNull(feedSection)
+    }
+
+    suspend fun loadHistory(): FeedSection? = withContext(Dispatchers.IO) {
+        runCatching {
+            service.contentService.historyObserve.blockingFirst().toSingleSection("History")
+        }.getOrNull()
+    }
+
+    suspend fun loadPlaylists(): List<FeedSection> = withContext(Dispatchers.IO) {
+        runCatching {
+            service.contentService.playlistRowsObserve.blockingFirst(emptyList()).toFeedSections()
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun search(query: String): List<FeedSection> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        service.contentService.getSearchObserve(q).blockingFirst(emptyList()).toFeedSections()
+    }
+
+    suspend fun getSearchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        runCatching {
+            service.contentService.getSearchTags(q).orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun loadChannel(channelId: String, fallbackName: String = "Channel"): ChannelInfo =
+        withContext(Dispatchers.IO) {
+            val raw = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
+            val sections = raw.toFeedSections()
+            ChannelInfo(
+                channelId = channelId,
+                name = fallbackName,
+                sections = sections,
+            )
+        }
+
+    suspend fun loadPlaylistItems(item: MediaItem): List<VideoCard> = withContext(Dispatchers.IO) {
+        runCatching {
+            service.contentService.getGroup(item)
+                ?.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun loadVideoDetail(videoId: String): VideoDetail = withContext(Dispatchers.IO) {
+        val formatInfo: MediaItemFormatInfo? = runCatching {
+            service.mediaItemService.getFormatInfo(videoId)
+        }.onFailure {
+            Log.e("VeloTubeRepo", "getFormatInfo failed for $videoId", it)
+        }.getOrNull()
+
+        val metadata = runCatching {
+            service.mediaItemService.getMetadata(videoId)
+        }.getOrNull()
+
+        val settings = preferencesStore.state.value
+        val sponsorSegments = if (settings.sponsorBlockEnabled) {
+            val categories = buildSet {
+                add(SponsorSegment.CATEGORY_SPONSOR)
+                add(SponsorSegment.CATEGORY_SELF_PROMO)
+                add(SponsorSegment.CATEGORY_INTERACTION)
+                if (settings.skipIntroOutro) {
+                    add(SponsorSegment.CATEGORY_INTRO)
+                    add(SponsorSegment.CATEGORY_OUTRO)
+                    add(SponsorSegment.CATEGORY_PREVIEW_RECAP)
+                }
+            }
+            runCatching {
+                service.mediaItemService.getSponsorSegments(videoId, categories)
+                    ?.map {
+                        SponsorSegmentData(
+                            startMs = it.startMs,
+                            endMs = it.endMs,
+                            category = it.category.orEmpty(),
+                            action = it.action.orEmpty(),
+                        )
+                    }.orEmpty()
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val dislikeCount = runCatching {
+            metadata?.dislikeCount?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+
+        val qualities = buildList {
+            formatInfo?.urlFormats?.forEach { fmt ->
+                val url = fmt.url ?: return@forEach
+                val h = fmt.height
+                val label = fmt.qualityLabel?.takeIf { it.isNotBlank() }
+                    ?: if (h > 0) "${h}p" else (fmt.quality ?: "Auto")
+                add(
+                    StreamQualityOption(
+                        label = label,
+                        height = if (h > 0) h else 360,
+                        url = url,
+                        mimeType = fmt.mimeType.orEmpty(),
+                        isDash = false,
+                    )
+                )
+            }
+        }.distinctBy { it.label }.sortedByDescending { it.height }
+
+        val hlsUrl = formatInfo?.hlsManifestUrl?.takeIf { it.isNotBlank() }
+        val dashUrl = formatInfo?.dashManifestUrl?.takeIf { it.isNotBlank() }
+        val hasMpdStream = formatInfo?.containsDashFormats() == true
+
+        val preferredHeight = settings.preferredQualityHeight
+        val bestProgressive = qualities.firstOrNull { it.height <= preferredHeight }?.url
+            ?: qualities.firstOrNull()?.url
+
+        val suggestions = metadata?.suggestions
+            ?.flatMap { it.mediaItems.orEmpty() }
+            ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+            ?.filter { it.id.isNotBlank() && it.id != videoId }
+            .orEmpty()
+
+        val chapters = metadata?.chapters?.map {
+            ChapterData(
+                title = it.title.orEmpty(),
+                startMs = it.startTimeMs,
+                thumbnailUrl = it.cardImageUrl,
+            )
+        }.orEmpty()
+
+        VideoDetail(
+            videoId = videoId,
+            title = metadata?.title?.takeIf { it.isNotBlank() }
+                ?: formatInfo?.title.orEmpty().ifBlank { "Untitled" },
+            author = metadata?.author?.takeIf { it.isNotBlank() }
+                ?: formatInfo?.author.orEmpty(),
+            authorAvatarUrl = metadata?.authorImageUrl,
+            channelId = metadata?.channelId ?: formatInfo?.channelId,
+            subscriberCount = metadata?.subscriberCount,
+            viewCount = metadata?.viewCount ?: formatInfo?.viewCount,
+            likeCount = metadata?.likeCount,
+            dislikeCount = dislikeCount,
+            publishedDate = metadata?.publishedDate ?: formatInfo?.uploadDate,
+            description = metadata?.description ?: formatInfo?.description.orEmpty(),
+            isSubscribed = metadata?.isSubscribed == true,
+            likeStatus = metadata?.likeStatus ?: 0,
+            isLive = metadata?.isLive == true || formatInfo?.isLive == true,
+            durationMs = (metadata?.durationMs ?: 0L).takeIf { it > 0 }
+                ?: formatInfo?.mediaDurationMs ?: 0L,
+            commentsKey = metadata?.commentsKey,
+            chapters = chapters,
+            suggestions = suggestions,
+            sponsorSegments = sponsorSegments,
+            hlsUrl = hlsUrl,
+            dashUrl = dashUrl,
+            hasMpdStream = hasMpdStream,
+            qualities = qualities,
+            defaultStreamUrl = bestProgressive ?: hlsUrl ?: dashUrl,
+            nextVideo = metadata?.nextVideo?.let { runCatching { it.toVideoCard() }.getOrNull() },
+        )
+    }
+
+    suspend fun getQuickStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val info = service.mediaItemService.getFormatInfo(videoId) ?: return@runCatching null
+            val preferred = preferencesStore.state.value.preferredQualityHeight
+            val urlFmt = info.urlFormats
+                ?.filter { !it.url.isNullOrBlank() }
+                ?.sortedByDescending { it.height }
+            val chosen = urlFmt?.firstOrNull { it.height <= preferred }?.url
+                ?: urlFmt?.firstOrNull()?.url
+            chosen ?: info.hlsManifestUrl?.takeIf { it.isNotBlank() }
+                ?: info.dashManifestUrl?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    suspend fun getComments(key: String): CommentsPage = withContext(Dispatchers.IO) {
+        runCatching {
+            val group = service.commentsService.getCommentsObserve(key).blockingFirst()
+            val list = group?.comments?.filterNot { it.isEmpty }?.mapIndexed { idx, c ->
+                CommentData(
+                    id = c.id ?: "$idx-${c.authorName}",
+                    authorName = c.authorName.orEmpty().ifBlank { "User" },
+                    authorPhoto = c.authorPhoto,
+                    message = c.message.orEmpty(),
+                    publishedDate = c.publishedDate,
+                    likeCount = c.likeCount,
+                    replyCount = c.replyCount,
+                    isLiked = c.isLiked,
+                    nestedCommentsKey = c.nestedCommentsKey,
+                )
+            }.orEmpty()
+            CommentsPage(comments = list, nextKey = group?.nextCommentsKey)
+        }.getOrDefault(CommentsPage(emptyList(), null))
+    }
+
+    suspend fun setLike(videoId: String, like: Boolean, currentlyLiked: Boolean) =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val item = SimpleMediaItemStub(videoId)
+                if (like) {
+                    if (currentlyLiked) service.mediaItemService.removeLike(item)
+                    else service.mediaItemService.setLike(item)
+                } else {
+                    service.mediaItemService.setDislike(item)
+                }
+            }
+        }
+
+    suspend fun setSubscribe(channelId: String, subscribe: Boolean) = withContext(Dispatchers.IO) {
+        runCatching {
+            if (subscribe) service.mediaItemService.subscribe(channelId)
+            else service.mediaItemService.unsubscribe(channelId)
+        }
+    }
+
+    suspend fun reportHistoryPosition(videoId: String, positionSec: Float) =
+        withContext(Dispatchers.IO) {
+            if (isSignedIn()) {
+                runCatching { service.mediaItemService.updateHistoryPosition(videoId, positionSec) }
+            }
+        }
+
+    // --- Account & SmartTube Device-Code Sign-In ---
+
+    fun isSignedIn(): Boolean = runCatching { service.signInService.isSigned }.getOrDefault(false)
+
+    fun getAccounts(): List<AccountInfo> = runCatching {
+        val selected = service.signInService.selectedAccount
+        service.signInService.accounts.orEmpty().filterNot { it.isEmpty }.map { acc ->
+            AccountInfo(
+                id = acc.id,
+                name = acc.name.orEmpty().ifBlank { "Google Account" },
+                email = acc.email.orEmpty(),
+                avatarUrl = acc.avatarImageUrl,
+                isSelected = selected != null && selected.id == acc.id,
+                rawAccount = acc,
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    fun selectAccount(account: Account) {
+        runCatching {
+            service.signInService.selectAccount(account)
+            service.invalidateCache()
+        }
+    }
+
+    fun removeAccount(account: Account) {
+        runCatching {
+            service.signInService.removeAccount(account)
+            service.invalidateCache()
+        }
+    }
+
+    fun signOut() {
+        runCatching {
+            val selected = service.signInService.selectedAccount
+            if (selected != null) {
+                service.signInService.removeAccount(selected)
+            } else {
+                service.signInService.accounts.orEmpty().forEach {
+                    service.signInService.removeAccount(it)
+                }
+            }
+            service.invalidateCache()
+        }
+    }
+
+    fun startDeviceCodeSignIn(
+        onCode: (String, String) -> Unit,
+        onComplete: () -> Unit,
+        onError: (Throwable) -> Unit,
+    ): Disposable {
+        return service.signInService.signInObserve()
+            .subscribeOn(Schedulers.io())
+            .subscribe(
+                { code -> onCode(code, "https://yt.be/activate") },
+                { err -> onError(err) },
+                {
+                    service.invalidateCache()
+                    onComplete()
+                },
+            )
+    }
+
+    private class SimpleMediaItemStub(private val vid: String) : MediaItem {
+        override fun getType() = MediaItem.TYPE_VIDEO
+        override fun isLive() = false
+        override fun isUpcoming() = false
+        override fun isShorts() = false
+        override fun getPercentWatched() = 0
+        override fun getStartTimeSeconds() = 0
+        override fun getAuthor() = null
+        override fun getFeedbackToken() = null
+        override fun getFeedbackToken2() = null
+        override fun getFeedbackEndpoint() = null
+        override fun getPlaylistId() = null
+        override fun getPlaylistIndex() = 0
+        override fun getParams() = null
+        override fun getReloadPageKey() = null
+        override fun hasNewContent() = false
+        override fun getId() = vid.hashCode()
+        override fun getTitle() = null
+        override fun getSecondTitle() = null
+        override fun getVideoId() = vid
+        override fun getContentType() = null
+        override fun getDurationMs() = 0L
+        override fun getBadgeText() = null
+        override fun getProductionDate() = null
+        override fun getPublishedDate() = 0L
+        override fun getCardImageUrl() = null
+        override fun getBackgroundImageUrl() = null
+        override fun getWidth() = 0
+        override fun getHeight() = 0
+        override fun getChannelId() = null
+        override fun getVideoPreviewUrl() = null
+        override fun getAudioChannelConfig() = null
+        override fun getPurchasePrice() = null
+        override fun getRentalPrice() = null
+        override fun getRatingStyle() = 0
+        override fun getRatingScore() = 0.0
+        override fun isMovie() = false
+        override fun hasUploads() = false
+        override fun getClickTrackingParams() = null
+        override fun getSearchQuery() = null
+    }
+}

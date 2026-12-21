@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded expressive pill backing -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,30 C44,24 64,24 74,30 C84,36 88,46 88,54 C88,62 84,72 74,78 C64,84 44,84 34,78 C24,72 20,62 20,54 C20,46 24,36 34,30 Z" />
+    <!-- Expressive rounded play triangle -->
+    <path
+        android:fillColor="#FF3B5C"
+        android:pathData="M47,41 C47,38.8 49.4,37.4 51.3,38.5 L67.8,48.3 C69.7,49.4 69.7,52.2 67.8,53.3 L51.3,63.1 C49.4,64.2 47,62.8 47,60.6 Z"
+        android:translateY="3" />
+</vector>
