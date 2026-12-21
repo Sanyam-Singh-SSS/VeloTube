@@ -115,15 +115,51 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         }.getOrElse { sections }
     }
 
+    private fun Throwable.hasNetworkCause(): Boolean {
+        var cur: Throwable? = this
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is java.io.IOException) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun io.reactivex.Observable<List<MediaGroup>>.collectFirstNonEmpty(): List<MediaGroup> {
+        val collected = mutableListOf<MediaGroup>()
+        runCatching {
+            this.take(3).blockingIterable().forEach { batch ->
+                val valid = batch.orEmpty().filterNotNull().filter { !it.isEmpty }
+                if (valid.isNotEmpty()) {
+                    collected.addAll(valid)
+                    if (collected.size >= 2) return collected
+                }
+            }
+        }
+        return collected
+    }
+
     suspend fun loadHome(category: HomeCategory): List<FeedSection> = withContext(Dispatchers.IO) {
         val raw = when (category) {
-            HomeCategory.HOME -> service.contentService.homeObserve.blockingFirst(emptyList())
-            HomeCategory.TRENDING -> service.contentService.trendingObserve.blockingFirst(emptyList())
-            HomeCategory.MUSIC -> service.contentService.musicObserve.blockingFirst(emptyList())
-            HomeCategory.GAMING -> service.contentService.gamingObserve.blockingFirst(emptyList())
-            HomeCategory.NEWS -> service.contentService.newsObserve.blockingFirst(emptyList())
-            HomeCategory.SPORTS -> service.contentService.sportsObserve.blockingFirst(emptyList())
-            HomeCategory.LIVE -> service.contentService.liveObserve.blockingFirst(emptyList())
+            HomeCategory.HOME -> {
+                val home = runCatching { service.contentService.home.orEmpty() }.getOrDefault(emptyList())
+                val nonEmpty = home.filterNotNull().filter { !it.isEmpty }
+                if (nonEmpty.isNotEmpty()) {
+                    nonEmpty
+                } else {
+                    // Fallback to Rx stream / Trending / Recommended so guest mode always has videos
+                    service.contentService.homeObserve.collectFirstNonEmpty()
+                        .ifEmpty { service.contentService.trendingObserve.collectFirstNonEmpty() }
+                        .ifEmpty { listOfNotNull(runCatching { service.contentService.recommended }.getOrNull()) }
+                }
+            }
+            HomeCategory.TRENDING -> service.contentService.trendingObserve.collectFirstNonEmpty()
+            HomeCategory.MUSIC -> service.contentService.musicObserve.collectFirstNonEmpty()
+            HomeCategory.GAMING -> service.contentService.gamingObserve.collectFirstNonEmpty()
+            HomeCategory.NEWS -> service.contentService.newsObserve.collectFirstNonEmpty()
+            HomeCategory.SPORTS -> service.contentService.sportsObserve.collectFirstNonEmpty()
+            HomeCategory.LIVE -> service.contentService.liveObserve.collectFirstNonEmpty()
         }
         val sections = raw.toFeedSections()
         applyDeArrowIfEnabled(sections)
@@ -435,7 +471,7 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         return service.signInService.signInObserve()
             .subscribeOn(Schedulers.io())
             .retry { attempts, err ->
-                attempts <= 2 && err is java.io.IOException
+                attempts <= 2 && err.hasNetworkCause()
             }
             .observeOn(io.reactivex.android.schedulers.AndroidSchedulers.mainThread())
             .subscribe(

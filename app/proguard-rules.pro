@@ -28,3 +28,7 @@
 -dontwarn org.slf4j.**
 -keep class org.xbill.** { *; }
 -keep class okhttp3.dnsoverhttps.** { *; }
+-dontobfuscate
+-keep class okhttp3.** { *; }
+-keep class okio.** { *; }
+-keep class net.minidev.** { *; }

@@ -52,5 +52,10 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+
+        <service
+            android:name=".service.SignInKeepaliveService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
     </application>
 </manifest>

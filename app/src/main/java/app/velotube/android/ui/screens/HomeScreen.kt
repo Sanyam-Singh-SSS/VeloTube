@@ -158,7 +158,7 @@ fun HomeScreen(
                     )
                 }
 
-                errorMessage != null && sections.isEmpty() -> {
+                (errorMessage != null || sections.isEmpty()) -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -167,7 +167,7 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Text(
-                            text = errorMessage.orEmpty(),
+                            text = errorMessage ?: "No videos returned yet. Tap retry to refresh.",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,

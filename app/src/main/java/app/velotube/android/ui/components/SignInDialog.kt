@@ -59,6 +59,7 @@ fun DeviceCodeSignInDialog(
 
     DisposableEffect(retryTrigger) {
         state = SignInCodeState(isLoading = true)
+        app.velotube.android.service.SignInKeepaliveService.start(context)
         val disposable = repository.startDeviceCodeSignIn(
             onCode = { code, url ->
                 state = SignInCodeState(
@@ -68,17 +69,22 @@ fun DeviceCodeSignInDialog(
                 )
             },
             onComplete = {
+                app.velotube.android.service.SignInKeepaliveService.stop(context)
                 state = state.copy(isLoading = false, success = true)
                 onSignedIn()
             },
             onError = { err ->
+                app.velotube.android.service.SignInKeepaliveService.stop(context)
                 state = state.copy(
                     isLoading = false,
-                    error = err.message ?: "Could not start Google sign-in",
+                    error = err.cause?.message ?: err.message ?: "Could not start Google sign-in",
                 )
             },
         )
-        onDispose { disposable.dispose() }
+        onDispose {
+            disposable.dispose()
+            app.velotube.android.service.SignInKeepaliveService.stop(context)
+        }
     }
 
     AlertDialog(
