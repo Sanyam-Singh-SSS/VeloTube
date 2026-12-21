@@ -434,6 +434,10 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
     ): Disposable {
         return service.signInService.signInObserve()
             .subscribeOn(Schedulers.io())
+            .retry { attempts, err ->
+                attempts <= 2 && err is java.io.IOException
+            }
+            .observeOn(io.reactivex.android.schedulers.AndroidSchedulers.mainThread())
             .subscribe(
                 { code -> onCode(code, "https://yt.be/activate") },
                 { err -> onError(err) },

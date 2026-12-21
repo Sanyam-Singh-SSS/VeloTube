@@ -30,12 +30,22 @@ class VeloTubeApp : Application(), ImageLoaderFactory {
         // Initialize SmartTube MediaServiceCore global preferences context
         runCatching {
             GlobalPreferences.instance(this)
+            GlobalPreferences.sInstance?.setPreferredDnsType(GlobalPreferences.DNS_TYPE_IPV4)
         }.onFailure {
             Log.w("VeloTubeApp", "GlobalPreferences init warning: ${it.message}")
         }
 
         preferencesStore = PreferencesStore(this)
         repository = YouTubeRepository(preferencesStore)
+
+        // Warm up SmartTube visitorData & sign-in service on a background thread for fast guest feeds
+        Thread {
+            runCatching {
+                com.liskovsoft.youtubeapi.service.YouTubeServiceManager.instance().warmUpCacheIfNeeded()
+            }.onFailure {
+                Log.w("VeloTubeApp", "WarmUp warning: ${it.message}")
+            }
+        }.start()
     }
 
     override fun newImageLoader(): ImageLoader {

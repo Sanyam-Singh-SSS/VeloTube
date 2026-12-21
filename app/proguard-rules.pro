@@ -26,3 +26,5 @@
 -dontwarn net.minidev.**
 -dontwarn com.florianingerl.**
 -dontwarn org.slf4j.**
+-keep class org.xbill.** { *; }
+-keep class okhttp3.dnsoverhttps.** { *; }

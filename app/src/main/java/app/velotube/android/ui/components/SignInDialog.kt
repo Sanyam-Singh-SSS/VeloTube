@@ -55,8 +55,10 @@ fun DeviceCodeSignInDialog(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var state by remember { mutableStateOf(SignInCodeState(isLoading = true)) }
+    var retryTrigger by remember { mutableStateOf(0) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(retryTrigger) {
+        state = SignInCodeState(isLoading = true)
         val disposable = repository.startDeviceCodeSignIn(
             onCode = { code, url ->
                 state = SignInCodeState(
@@ -118,6 +120,13 @@ fun DeviceCodeSignInDialog(
                             style = MaterialTheme.typography.bodyMedium,
                             textAlign = TextAlign.Center,
                         )
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = { retryTrigger++ },
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Text("Retry")
+                        }
                     }
 
                     state.isLoading -> {
