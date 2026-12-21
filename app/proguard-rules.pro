@@ -8,7 +8,21 @@
 -keep class retrofit2.** { *; }
 -dontwarn retrofit2.**
 -keep class com.google.gson.** { *; }
+-dontwarn com.google.gson.**
+-keep class com.jayway.jsonpath.** { *; }
+-dontwarn com.jayway.jsonpath.**
+-keep class org.apache.commons.** { *; }
+-dontwarn org.apache.commons.**
 -keepattributes Signature, *Annotation*, EnclosingMethod, InnerClasses
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn java.lang.invoke.**
+-dontwarn javax.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.xbill.**
+-dontwarn io.reactivex.**
+-dontwarn net.minidev.**
+-dontwarn com.florianingerl.**
+-dontwarn org.slf4j.**
