@@ -269,27 +269,79 @@ fun LibraryScreen(
                                 Text(
                                     text = v.title,
                                     style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp),
                                 )
+                                if (v.channelName.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = v.channelName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            playlists.forEach { section ->
+            if (playlists.isNotEmpty()) {
                 item {
                     Text(
-                        text = section.title.ifBlank { "Playlists" },
+                        text = "Playlists",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onBackground,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
                     )
                 }
-                itemsIndexed(section.items.take(12), key = { i, v -> "pl-${v.id}-$i" }) { _, item ->
-                    CompactVideoRow(video = item, onClick = { onVideoClick(item) })
+                item {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        itemsIndexed(playlists, key = { i, sec -> "pl-sec-${sec.title}-$i" }) { _, sec ->
+                            val firstItem = sec.items.firstOrNull()
+                            Column(
+                                modifier = Modifier
+                                    .width(176.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .clickable { firstItem?.let { onVideoClick(it) } }
+                                    .padding(bottom = 10.dp),
+                            ) {
+                                AsyncImage(
+                                    model = firstItem?.thumbnailUrl,
+                                    contentDescription = sec.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(98.dp)
+                                        .clip(RoundedCornerShape(18.dp)),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = sec.title.ifBlank { "Playlist" },
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                )
+                                Text(
+                                    text = "${sec.items.size} videos",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

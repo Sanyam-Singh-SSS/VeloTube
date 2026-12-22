@@ -80,13 +80,16 @@ fun HomeScreen(
         }
         if (refresh) isRefreshing = true else isLoading = true
         errorMessage = null
-        runCatching { repository.loadHome(category) }
-            .onSuccess { loaded ->
-                if (loaded.isNotEmpty()) {
-                    cache.homeSections[category] = loaded
-                }
+        try {
+            val loaded = repository.loadHome(category)
+            if (loaded.isNotEmpty()) {
+                cache.homeSections[category] = loaded
             }
-            .onFailure { errorMessage = it.message ?: "Unable to load feed. Check your connection." }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            errorMessage = err.message ?: "Unable to load feed. Check your connection."
+        }
         isLoading = false
         isRefreshing = false
     }

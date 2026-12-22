@@ -95,10 +95,10 @@ object PlaybackEngine {
             ChannelAvatarCache.init(appCtx)
 
             val selector = DefaultTrackSelector(appCtx).apply {
-                // Default: 720p H.264 (updated live when preferences load or change)
+                // Default: 720p H.264 (square-safe 1280x1280 for both 16:9 and 9:16 videos)
                 setParameters(
                     buildUponParameters()
-                        .setMaxVideoSize(Int.MAX_VALUE, 720)
+                        .setMaxVideoSize(1280, 1280)
                         .setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)
                         .setForceHighestSupportedBitrate(false)
                         .build()
@@ -129,11 +129,23 @@ object PlaybackEngine {
         }
     }
 
+    private fun maxDimensionForHeight(height: Int): Int = when {
+        height <= 0 -> Int.MAX_VALUE
+        height <= 144 -> 256
+        height <= 240 -> 426
+        height <= 360 -> 640
+        height <= 480 -> 854
+        height <= 720 -> 1280
+        height <= 1080 -> 1920
+        height <= 1440 -> 2560
+        else -> 3840
+    }
+
     fun applyPreferredTrackParams(maxHeight: Int, codec: VideoCodec) {
         val selector = trackSelector ?: return
-        val effectiveHeight = if (maxHeight > 0) maxHeight else Int.MAX_VALUE
+        val maxDim = maxDimensionForHeight(maxHeight)
         val builder = selector.buildUponParameters()
-            .setMaxVideoSize(Int.MAX_VALUE, effectiveHeight)
+            .setMaxVideoSize(maxDim, maxDim)
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
         when (codec) {
             VideoCodec.H264 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)

@@ -81,15 +81,23 @@ fun CommentsSheetContent(
         }
     }
 
-    LaunchedEffect(shouldLoadMore, nextKey, isLoadingMore) {
+    LaunchedEffect(shouldLoadMore, nextKey, isLoading) {
         val k = nextKey
-        if (shouldLoadMore && k != null && !isLoadingMore && !isLoading) {
+        if (shouldLoadMore && !k.isNullOrBlank() && !isLoadingMore && !isLoading) {
             isLoadingMore = true
-            val more = repository.getComments(k)
-            val existingIds = comments.mapTo(mutableSetOf()) { it.id }
-            comments = comments + more.comments.filterNot { it.id in existingIds }
-            nextKey = more.nextKey
-            isLoadingMore = false
+            try {
+                val more = runCatching { repository.getComments(k) }.getOrNull()
+                if (more != null) {
+                    val existingIds = comments.mapTo(mutableSetOf()) { it.id }
+                    val added = more.comments.filterNot { it.id in existingIds }
+                    comments = comments + added
+                    nextKey = if (more.nextKey == k || added.isEmpty()) null else more.nextKey
+                } else {
+                    nextKey = null
+                }
+            } finally {
+                isLoadingMore = false
+            }
         }
     }
 

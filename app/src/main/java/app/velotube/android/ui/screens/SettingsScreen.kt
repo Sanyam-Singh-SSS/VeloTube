@@ -124,6 +124,48 @@ fun SettingsScreen(
                         checked = settings.showShortsTab,
                         onCheckedChange = { v -> preferencesStore.update { it.copy(showShortsTab = v) } },
                     )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Home recommendations source",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        app.velotube.android.data.HomeFeedSource.entries.forEach { src ->
+                            val selected = settings.homeFeedSource == src
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        com.liskovsoft.youtubeapi.browse.v2.BrowseConfig.setUseWebHome(
+                                            src == app.velotube.android.data.HomeFeedSource.WEB
+                                        )
+                                        preferencesStore.update { it.copy(homeFeedSource = src) }
+                                    },
+                            ) {
+                                Text(
+                                    text = src.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 10.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
                 }
             }
 

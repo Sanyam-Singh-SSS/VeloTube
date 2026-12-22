@@ -182,17 +182,29 @@ fun ChannelScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // Channel Header Card
+                // Channel Banner + Header Card (official YouTube style)
                 item {
                     Surface(
                         shape = RoundedCornerShape(26.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        Column {
+                            val banner = info?.bannerUrl
+                            if (!banner.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = banner,
+                                    contentDescription = "$fallbackName banner",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(112.dp),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                             Box(
                                 modifier = Modifier
                                     .size(62.dp)
@@ -260,6 +272,7 @@ fun ChannelScreen(
                         }
                     }
                 }
+            }
 
                 // Classic YouTube Expressive Tabs
                 item {

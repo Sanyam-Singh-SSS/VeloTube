@@ -221,31 +221,31 @@ fun VeloTubeRoot(
     val selectedAccount = accounts.firstOrNull { it.isSelected } ?: accounts.firstOrNull()
     val bottomChromeHeight = if (nowPlaying.videoId != null) 152.dp else 86.dp
 
-    // SEAMLESS CONTINUOUS MINIMIZE ANIMATION (single unified progress — ZERO mid-way stall or pop!)
+    // SEAMLESS CONTINUOUS MINIMIZE ANIMATION (single unified progress — ZERO 75% stall or pop!)
     val showWatch = watchExpanded && activeWatchId != null
     val rawDragFraction = if (showWatch && !isInPipMode && !isFullscreen) {
-        (watchDragY / 1100f).coerceIn(0f, 0.72f)
+        (watchDragY / 950f).coerceIn(0f, 0.96f)
     } else 0f
     val targetExpand = if (isInPipMode) 1f else if (showWatch) (1f - rawDragFraction) else 0f
     val expandProgress by animateFloatAsState(
         targetValue = targetExpand,
         animationSpec = if (rawDragFraction > 0.01f) {
-            spring(dampingRatio = 0.92f, stiffness = 900f)
+            spring(dampingRatio = 0.94f, stiffness = 1000f)
         } else {
-            spring(dampingRatio = 0.86f, stiffness = 340f)
+            spring(dampingRatio = 0.88f, stiffness = 320f)
         },
         label = "watch_expand_progress",
     )
     // Clear leftover drag offset only once fully minimized
     LaunchedEffect(showWatch, expandProgress) {
-        if (!showWatch && expandProgress < 0.05f && watchDragY != 0f) {
+        if (!showWatch && expandProgress < 0.04f && watchDragY != 0f) {
             watchDragY = 0f
         }
     }
     val watchScale = if (isInPipMode || isFullscreen) {
         1f
     } else {
-        (0.88f + 0.12f * expandProgress).coerceIn(0.88f, 1f)
+        (0.90f + 0.10f * expandProgress).coerceIn(0.90f, 1f)
     }
     val watchCorner by animateDpAsState(
         targetValue = if (isInPipMode || isFullscreen) 0.dp
@@ -253,7 +253,7 @@ fun VeloTubeRoot(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "watch_corner",
     )
-    val isSurfaceVisible = isInPipMode || expandProgress > 0.015f
+    val isSurfaceVisible = isInPipMode || expandProgress > 0.01f
 
     Box(
         modifier = Modifier
@@ -441,12 +441,17 @@ fun VeloTubeRoot(
                 .fillMaxSize()
                 .zIndex(if (isSurfaceVisible) 1f else -1f)
                 .graphicsLayer {
-                    if (!isInPipMode) {
-                        val travel = (size.height - 150.dp.toPx()).coerceAtLeast(0f)
+                    if (!isInPipMode && !isFullscreen) {
+                        val travel = (size.height - 130.dp.toPx()).coerceAtLeast(0f)
                         translationY = (1f - expandProgress) * travel
                         scaleX = watchScale
                         scaleY = watchScale
-                        alpha = (expandProgress / 0.30f).coerceIn(0f, 1f)
+                        alpha = (expandProgress / 0.22f).coerceIn(0f, 1f)
+                    } else {
+                        translationY = 0f
+                        scaleX = 1f
+                        scaleY = 1f
+                        alpha = 1f
                     }
                 }
                 .clip(RoundedCornerShape(watchCorner))

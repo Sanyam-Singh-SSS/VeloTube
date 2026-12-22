@@ -32,6 +32,7 @@ class AppStateCache {
 
     // Shorts state + preloaded stream URLs
     var shortsList by mutableStateOf<List<VideoCard>>(emptyList())
+    var lastShortsGroup: com.liskovsoft.mediaserviceinterfaces.data.MediaGroup? = null
     var shortsLoaded by mutableStateOf(false)
     var lastShortIndex by mutableIntStateOf(0)
     var lastShortPositionMs by mutableLongStateOf(0L)

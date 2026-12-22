@@ -159,6 +159,9 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
     }
 
     suspend fun loadHome(category: HomeCategory): List<FeedSection> = withContext(Dispatchers.IO) {
+        val useWeb = preferencesStore.state.value.homeFeedSource == HomeFeedSource.WEB
+        com.liskovsoft.youtubeapi.browse.v2.BrowseConfig.setUseWebHome(useWeb)
+
         val raw = when (category) {
             HomeCategory.HOME -> {
                 val home = runCatching { service.contentService.home.orEmpty() }.getOrDefault(emptyList())
@@ -181,6 +184,39 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         }
         val sections = raw.toFeedSections()
         applyDeArrowIfEnabled(sections)
+    }
+
+    suspend fun loadShortsGroup(): Pair<List<VideoCard>, MediaGroup?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val group = service.contentService.shortsObserve.blockingFirst()
+            val items = group?.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                ?.filter { it.id.isNotBlank() && !it.isChannel && !it.isPlaylist }
+                .orEmpty()
+            items to group
+        }.getOrDefault(emptyList<VideoCard>() to null)
+    }
+
+    suspend fun loadMoreShorts(lastGroup: MediaGroup?): Pair<List<VideoCard>, MediaGroup?> = withContext(Dispatchers.IO) {
+        if (lastGroup != null) {
+            val continued = runCatching { service.contentService.continueGroup(lastGroup) }.getOrNull()
+            val items = continued?.mediaItems
+                ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                ?.filter { it.id.isNotBlank() && !it.isChannel && !it.isPlaylist }
+                .orEmpty()
+            if (items.isNotEmpty()) return@withContext items to continued
+        }
+        // Fallback: fetch a fresh batch so Shorts scrolling NEVER stops
+        loadShortsGroup()
+    }
+
+    suspend fun getShortMetadata(videoId: String): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val meta = service.mediaItemService.getMetadata(videoId)
+            val likes = meta?.likeCount?.takeIf { it.isNotBlank() }
+            val cKey = meta?.commentsKey
+            likes to cKey
+        }.getOrDefault(null to null)
     }
 
     suspend fun continueGroup(group: MediaGroup): FeedSection? = withContext(Dispatchers.IO) {
@@ -240,18 +276,58 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         }.getOrDefault(emptyList())
     }
 
+    private fun fetchChannelBanner(channelId: String): String? {
+        return try {
+            val client = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val body = org.json.JSONObject()
+                .put(
+                    "context",
+                    org.json.JSONObject().put(
+                        "client",
+                        org.json.JSONObject()
+                            .put("clientName", "MWEB")
+                            .put("clientVersion", "2.20251015.01.00")
+                            .put("hl", "en")
+                    )
+                )
+                .put("browseId", channelId)
+            val media = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+            val req = okhttp3.Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+                .post(okhttp3.RequestBody.Companion.run { body.toString().toRequestBody(media) })
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val json = resp.body?.string().orEmpty()
+                val match = Regex("https://yt3\\.googleusercontent\\.com/[^\"\\\\]+w\\d+[^\"\\\\]*").find(json)
+                    ?: Regex("https://lh3\\.googleusercontent\\.com/[^\"\\\\]+").find(json)
+                match?.value?.replace("\\u003d", "=")?.replace("\\/", "/")
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun loadChannel(channelId: String, fallbackName: String = "Channel"): ChannelInfo =
         withContext(Dispatchers.IO) {
-            val raw = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
-            val sections = raw.toFeedSections()
-            val avatar = ChannelAvatarCache.get(channelId, fallbackName)
-                ?: ChannelAvatarCache.fetchAvatar(channelId, fallbackName)
-            ChannelInfo(
-                channelId = channelId,
-                name = fallbackName,
-                avatarUrl = avatar,
-                sections = sections,
-            )
+            coroutineScope {
+                val bannerDeferred = async { fetchChannelBanner(channelId) }
+                val raw = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
+                val sections = raw.toFeedSections()
+                val avatar = ChannelAvatarCache.get(channelId, fallbackName)
+                    ?: ChannelAvatarCache.fetchAvatar(channelId, fallbackName)
+                val banner = bannerDeferred.await()
+                ChannelInfo(
+                    channelId = channelId,
+                    name = fallbackName,
+                    avatarUrl = avatar,
+                    bannerUrl = banner,
+                    sections = sections,
+                )
+            }
         }
 
     suspend fun loadPlaylistItems(item: MediaItem): List<VideoCard> = withContext(Dispatchers.IO) {
@@ -410,7 +486,11 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         }
 
         // Capture SmartTube MPD manifest XML FIRST (MeeTube primary DASH playback path!)
-        val mpdXml: String? = if (formatInfo?.containsDashFormats() == true) {
+        val hasHighResAdaptive = formatInfo?.adaptiveFormats?.any {
+            it.mimeType.orEmpty().startsWith("video/", ignoreCase = true) &&
+                (it.height >= 480 || it.qualityLabel.orEmpty().contains(Regex("480|720|1080|1440|2160")))
+        } == true
+        val mpdXml: String? = if (formatInfo?.containsDashFormats() == true || hasHighResAdaptive) {
             runCatching {
                 formatInfo.createMpdStream()?.bufferedReader()?.use { it.readText() }
                     ?.takeIf { it.contains("<MPD") }

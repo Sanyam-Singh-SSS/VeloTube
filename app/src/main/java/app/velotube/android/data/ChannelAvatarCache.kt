@@ -90,18 +90,73 @@ object ChannelAvatarCache {
 
     /**
      * Blocking lookup (call on Dispatchers.IO). Returns found avatar URL or null.
+     * Supports videoId fallback via YouTube oEmbed (MeeTube ChannelAvatars.byVideo pattern).
      */
-    fun fetchAvatar(channelId: String?, channelName: String?): String? {
+    fun fetchAvatar(channelId: String?, channelName: String?, videoId: String? = null): String? {
         get(channelId, channelName)?.let { return it }
 
         val validId = channelId?.takeIf { it.startsWith("UC") }
         val cleanName = channelName?.trim()?.takeIf { it.isNotEmpty() }
-        val query = validId ?: cleanName ?: return null
-        val lookupKey = validId ?: cleanName!!.lowercase()
+        val query = validId ?: cleanName
+        val lookupKey = validId ?: cleanName?.lowercase() ?: videoId?.let { "vid:$it" } ?: return null
 
         if (missing.contains(lookupKey)) return null
         if (!inflight.add(lookupKey)) return null
 
+        return try {
+            val found = if (query != null) {
+                searchChannelAvatar(query, validId, cleanName)
+            } else null
+
+            val resolved = found ?: if (!videoId.isNullOrBlank()) {
+                fetchViaOembed(videoId, cleanName)
+            } else null
+
+            if (!resolved.isNullOrBlank()) {
+                put(validId, cleanName, resolved)
+                resolved
+            } else {
+                missing.add(lookupKey)
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            inflight.remove(lookupKey)
+        }
+    }
+
+    private fun fetchViaOembed(videoId: String, fallbackName: String?): String? {
+        return try {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=$videoId")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val json = JSONObject(resp.body?.string().orEmpty())
+                val authorUrl = json.optString("author_url", "")
+                val authorName = json.optString("author_name", "").ifBlank { fallbackName.orEmpty() }
+                val path = android.net.Uri.parse(authorUrl).path.orEmpty()
+                when {
+                    path.startsWith("/channel/UC") -> {
+                        val cid = path.removePrefix("/channel/")
+                        searchChannelAvatar(cid, cid, authorName)
+                    }
+                    path.startsWith("/@") -> {
+                        searchChannelAvatar(path.removePrefix("/"), null, authorName.ifBlank { null })
+                    }
+                    authorName.isNotBlank() -> {
+                        searchChannelAvatar(authorName, null, authorName)
+                    }
+                    else -> null
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun searchChannelAvatar(query: String, channelId: String?, name: String?): String? {
         return try {
             val body = JSONObject()
                 .put(
@@ -123,24 +178,13 @@ object ChannelAvatarCache {
                 .build()
 
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return null
-                }
+                if (!resp.isSuccessful) return null
                 val text = resp.body?.string().orEmpty()
                 if (text.isBlank()) return null
-                val found = findChannelAvatar(JSONObject(text), validId, cleanName)
-                if (!found.isNullOrBlank()) {
-                    put(validId, cleanName, found)
-                    found
-                } else {
-                    missing.add(lookupKey)
-                    null
-                }
+                findChannelAvatar(JSONObject(text), channelId, name)
             }
         } catch (_: Throwable) {
             null
-        } finally {
-            inflight.remove(lookupKey)
         }
     }
 

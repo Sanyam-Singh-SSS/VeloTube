@@ -1,9 +1,12 @@
 package app.velotube.android.ui.screens
 
+import android.content.Intent
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,11 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Comment
-import androidx.compose.material.icons.rounded.OpenInFull
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,24 +40,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -62,18 +73,30 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.velotube.android.data.AppStateCache
+import app.velotube.android.data.ChannelAvatarCache
 import app.velotube.android.data.PlaybackEngine
 import app.velotube.android.data.VideoCard
 import app.velotube.android.data.YouTubeRepository
+import app.velotube.android.ui.components.CommentsSheetContent
 import app.velotube.android.ui.components.ExpressiveLoader
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Single persistent ExoPlayer + single persistent PlayerView OUTSIDE VerticalPager.
- * Swiping swaps ONLY the MediaItem on the same player & attached Surface—ZERO setOutputSurface()
- * calls, ZERO codec teardown between swipes (OMX.qcom safe on Android 17).
- * Safe teardown order on exit: stop() -> clearMediaItems() -> release().
+ * Single persistent ExoPlayer + single persistent PlayerView OUTSIDE VerticalPager (OMX.qcom safe).
+ *
+ * v1.0.7 fixes:
+ *  - ZERO flash of previous Short (PlayerView is hidden immediately until first frame of NEW mediaId).
+ *  - Infinite Shorts pagination (never stops scrolling, retries automatically).
+ *  - Stops Shorts cleanly when app moves to background (ON_STOP).
+ *  - Hold anywhere for 2x playback with subtle top "2x" badge.
+ *  - Right rail: Like (with live count) -> Comments (with count) -> Share (no Play/Pause button).
+ *  - Minimal straight-line scrubbable progress bar flush at the bottom.
+ *  - Comments drawer attached flush to the bottom edge (no gap/strip underneath).
+ *  - oEmbed fallback for channel logos in Shorts.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -86,13 +109,15 @@ fun ShortsScreen(
     bottomPadding: PaddingValues,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val shorts = cache.shortsList
     var isLoading by remember { mutableStateOf(!cache.shortsLoaded && shorts.isEmpty()) }
+    var isLoadingMore by remember { mutableStateOf(false) }
 
     val shortsPlayer = remember {
         val lc = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(4_000, 14_000, 600, 1_200)
+            .setBufferDurationsMs(4_000, 14_000, 500, 1_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         ExoPlayer.Builder(context)
@@ -105,11 +130,41 @@ fun ShortsScreen(
     }
 
     var isVideoReady by remember { mutableStateOf(false) }
+    var boundMediaId by remember { mutableStateOf<String?>(null) }
+    var boundPage by remember { mutableIntStateOf(-1) }
+    var isSpeed2x by remember { mutableStateOf(false) }
+    var currentPosMs by remember { mutableLongStateOf(0L) }
+    var currentDurMs by remember { mutableLongStateOf(1L) }
+
+    // Per-short metadata: like count, commentsKey, liked state
+    val likeCounts = remember { mutableStateMapOf<String, String>() }
+    val commentKeys = remember { mutableStateMapOf<String, String>() }
+    val likedIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    // Pause/stop Shorts cleanly when app goes to background (no black frozen frame on resume!)
+    DisposableEffect(lifecycleOwner, shortsPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                shortsPlayer.playWhenReady = false
+                shortsPlayer.pause()
+            } else if (event == Lifecycle.Event.ON_START) {
+                if (boundMediaId != null) {
+                    shortsPlayer.playWhenReady = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                isVideoReady = true
+                // Only reveal surface when the frame actually belongs to the currently bound Short!
+                if (shortsPlayer.currentMediaItem?.mediaId == boundMediaId && boundMediaId != null) {
+                    isVideoReady = true
+                }
             }
         }
         shortsPlayer.addListener(listener)
@@ -122,12 +177,22 @@ fun ShortsScreen(
         }
     }
 
+    // Track playback position smoothly for the minimal bottom progress bar
+    LaunchedEffect(shortsPlayer) {
+        while (true) {
+            currentPosMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+            currentDurMs = shortsPlayer.duration.coerceAtLeast(1L)
+            delay(180L)
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (!cache.shortsLoaded || cache.shortsList.isEmpty()) {
             isLoading = true
-            val fetched = repository.loadShorts()
+            val (fetched, group) = repository.loadShortsGroup()
             if (fetched.isNotEmpty()) {
                 cache.shortsList = fetched
+                cache.lastShortsGroup = group
                 cache.shortsLoaded = true
             }
             isLoading = false
@@ -171,13 +236,12 @@ fun ShortsScreen(
 
     val initialPage = cache.lastShortIndex.coerceIn(0, (shorts.size - 1).coerceAtLeast(0))
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { shorts.size })
-    var isPaused by remember { mutableStateOf(false) }
     var showShortComments by remember { mutableStateOf(false) }
     var commentsVideoId by remember { mutableStateOf<String?>(null) }
 
-    // Pre-resolve stream URLs for the next 3 Shorts (no extra hardware decoder instances!)
+    // Pre-resolve stream URLs for the next 4 Shorts (no extra hardware decoder instances!)
     fun preloadUpcomingUrls(currentIndex: Int) {
-        for (offset in 1..3) {
+        for (offset in 1..4) {
             val next = shorts.getOrNull(currentIndex + offset) ?: continue
             if (!cache.shortStreamUrls.containsKey(next.id)) {
                 scope.launch {
@@ -190,37 +254,83 @@ fun ShortsScreen(
         }
     }
 
-    // Swap ONLY the MediaItem on the single persistent player & surface when page settles
-    LaunchedEffect(pagerState.settledPage, shorts) {
+    // Infinite Shorts pagination: NEVER let the Shorts feed stop!
+    fun loadMoreIfNeeded(page: Int) {
+        if (isLoadingMore) return
+        if (page >= shorts.size - 4) {
+            isLoadingMore = true
+            scope.launch {
+                try {
+                    val (more, nextGroup) = repository.loadMoreShorts(cache.lastShortsGroup)
+                    if (more.isNotEmpty()) {
+                        val existingIds = cache.shortsList.mapTo(HashSet()) { it.id }
+                        val unique = more.filter { existingIds.add(it.id) }
+                        if (unique.isNotEmpty()) {
+                            cache.shortsList = cache.shortsList + unique
+                        } else {
+                            // Append even if recycled so endless scrolling never hits a wall
+                            cache.shortsList = cache.shortsList + more
+                        }
+                        if (nextGroup != null) cache.lastShortsGroup = nextGroup
+                    }
+                } finally {
+                    isLoadingMore = false
+                }
+            }
+        }
+    }
+
+    // Immediately hide previous Short's frame when user settles on a DIFFERENT page (ZERO flash!)
+    LaunchedEffect(pagerState.settledPage) {
         val page = pagerState.settledPage
         val current = shorts.getOrNull(page) ?: return@LaunchedEffect
+        if (boundMediaId != current.id) {
+            isVideoReady = false
+        }
 
         val isResumingSameShort = page == cache.lastShortIndex && cache.lastShortPositionMs > 500L
         val resumePos = if (isResumingSameShort) cache.lastShortPositionMs else 0L
         cache.lastShortIndex = page
         if (!isResumingSameShort) cache.lastShortPositionMs = 0L
 
-        isPaused = false
-        isVideoReady = false
+        boundMediaId = current.id
+        boundPage = page
+        isSpeed2x = false
+        shortsPlayer.playbackParameters = PlaybackParameters(1f)
 
         val url = cache.shortStreamUrls[current.id] ?: repository.getQuickStreamUrl(current.id)?.also {
             cache.shortStreamUrls[current.id] = it
         }
-        if (url != null) {
-            // Reuse same ExoPlayer & attached Surface — NO stop/clearSurface between swipes!
-            shortsPlayer.setMediaItem(MediaItem.fromUri(url), resumePos)
+        if (url != null && boundMediaId == current.id) {
+            val item = MediaItem.Builder()
+                .setMediaId(current.id)
+                .setUri(url)
+                .build()
+            shortsPlayer.setMediaItem(item, resumePos)
             shortsPlayer.prepare()
             shortsPlayer.playWhenReady = true
         }
 
+        // Fetch like count + commentsKey asynchronously
+        if (!likeCounts.containsKey(current.id) || !commentKeys.containsKey(current.id)) {
+            scope.launch {
+                val (likes, cKey) = repository.getShortMetadata(current.id)
+                if (!likes.isNullOrBlank()) likeCounts[current.id] = likes
+                if (!cKey.isNullOrBlank()) commentKeys[current.id] = cKey
+            }
+        }
+
         preloadUpcomingUrls(page)
+        loadMoreIfNeeded(page)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // 1. SINGLE PERSISTENT PlayerView outside VerticalPager (never detached/recreated on swipe!)
-        // Moves 1:1 continuously with the active Short's UI using graphicsLayer translationY!
-        val activePage = pagerState.settledPage
-        val continuousOffset = (activePage - pagerState.currentPage) - pagerState.currentPageOffsetFraction
+        // Moves 1:1 continuously with the bound Short's UI via graphicsLayer translationY.
+        val continuousOffset = if (boundPage >= 0) {
+            (boundPage - pagerState.currentPage) - pagerState.currentPageOffsetFraction
+        } else 0f
+        val showSurface = isVideoReady && boundPage == pagerState.settledPage
 
         AndroidView(
             factory = { ctx ->
@@ -244,7 +354,7 @@ fun ShortsScreen(
                 .fillMaxSize()
                 .graphicsLayer {
                     translationY = continuousOffset * size.height
-                    alpha = if (isVideoReady) 1f else 0f
+                    alpha = if (showSurface) 1f else 0f
                 },
         )
 
@@ -255,44 +365,44 @@ fun ShortsScreen(
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val item = shorts[page]
-            val isCurrent = page == pagerState.settledPage
+            val isCurrent = page == pagerState.settledPage && page == boundPage
+            val liked = likedIds[item.id] == true
+            val likeLabel = likeCounts[item.id] ?: if (liked) "1" else "Like"
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable {
-                        if (isCurrent) {
-                            isPaused = !isPaused
-                            shortsPlayer.playWhenReady = !isPaused
-                        }
+                    .pointerInput(item.id, isCurrent) {
+                        detectTapGestures(
+                            onTap = {
+                                if (isCurrent) {
+                                    shortsPlayer.playWhenReady = !shortsPlayer.playWhenReady
+                                }
+                            },
+                            onLongPress = {
+                                if (isCurrent) {
+                                    isSpeed2x = true
+                                    shortsPlayer.playbackParameters = PlaybackParameters(2f)
+                                }
+                            },
+                            onPress = {
+                                tryAwaitRelease()
+                                if (isSpeed2x) {
+                                    isSpeed2x = false
+                                    shortsPlayer.playbackParameters = PlaybackParameters(1f)
+                                }
+                            },
+                        )
                     },
             ) {
-                // Show thumbnail until first frame of this Short renders on the shared Surface
-                if (!isCurrent || !isVideoReady) {
+                // Show thumbnail until first frame of THIS exact Short renders on the shared Surface
+                if (!isCurrent || !showSurface) {
                     AsyncImage(
                         model = item.thumbnailUrl,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
-                }
-
-                if (isCurrent && isPaused) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x88000000)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Paused",
-                            tint = Color.White,
-                            modifier = Modifier.size(44.dp),
-                        )
-                    }
                 }
 
                 Box(
@@ -312,7 +422,7 @@ fun ShortsScreen(
                         .fillMaxWidth()
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
-                        .padding(start = 16.dp, end = 12.dp, bottom = 18.dp),
+                        .padding(start = 16.dp, end = 12.dp, bottom = 22.dp),
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -322,18 +432,22 @@ fun ShortsScreen(
                                 item.channelId?.let { onChannelClick(it, item.channelName) }
                             },
                         ) {
-                            var shortAvatar by remember(item.channelId, item.channelName) {
+                            val avatarState = remember(item.id, item.channelId, item.channelName) {
                                 mutableStateOf(
                                     item.channelAvatarUrl
-                                        ?: app.velotube.android.data.ChannelAvatarCache.get(item.channelId, item.channelName)
+                                        ?: ChannelAvatarCache.get(item.channelId, item.channelName)
                                 )
                             }
-                            LaunchedEffect(item.channelId, item.channelName, shortAvatar) {
-                                if (shortAvatar.isNullOrBlank() && (!item.channelId.isNullOrBlank() || item.channelName.isNotBlank())) {
-                                    val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                        app.velotube.android.data.ChannelAvatarCache.fetchAvatar(item.channelId, item.channelName)
+                            LaunchedEffect(item.id, item.channelId, item.channelName, avatarState.value) {
+                                if (avatarState.value.isNullOrBlank()) {
+                                    val fetched = withContext(Dispatchers.IO) {
+                                        ChannelAvatarCache.fetchAvatar(
+                                            channelId = item.channelId,
+                                            channelName = item.channelName,
+                                            videoId = item.id,
+                                        )
                                     }
-                                    if (!fetched.isNullOrBlank()) shortAvatar = fetched
+                                    if (!fetched.isNullOrBlank()) avatarState.value = fetched
                                 }
                             }
                             Box(
@@ -343,9 +457,9 @@ fun ShortsScreen(
                                     .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (!shortAvatar.isNullOrBlank()) {
+                                if (!avatarState.value.isNullOrBlank()) {
                                     AsyncImage(
-                                        model = shortAvatar,
+                                        model = avatarState.value,
                                         contentDescription = item.channelName,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
@@ -379,24 +493,27 @@ fun ShortsScreen(
 
                     Spacer(Modifier.width(12.dp))
 
+                    // Right rail: Like (with count) -> Comments -> Share (NO Play/Pause button!)
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         ShortActionPill(
-                            icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                            label = if (isPaused) "Play" else "Pause",
-                            onClick = {
-                                isPaused = !isPaused
-                                shortsPlayer.playWhenReady = !isPaused
-                            },
-                        )
-                        ShortActionPill(
                             icon = Icons.Rounded.ThumbUp,
-                            label = "Like",
+                            label = likeLabel,
+                            highlighted = liked,
                             onClick = {
+                                val nextLiked = !liked
+                                likedIds[item.id] = nextLiked
+                                val base = likeCounts[item.id]
+                                val numeric = base?.replace(",", "")?.trim()?.toLongOrNull()
+                                if (numeric != null) {
+                                    likeCounts[item.id] = (numeric + if (nextLiked) 1 else -1).coerceAtLeast(0L).toString()
+                                } else if (base == null) {
+                                    likeCounts[item.id] = if (nextLiked) "1" else "Like"
+                                }
                                 scope.launch {
-                                    repository.setLike(item.id, like = true, currentlyLiked = false)
+                                    repository.setLike(item.id, like = nextLiked, currentlyLiked = liked)
                                 }
                             },
                         )
@@ -408,8 +525,85 @@ fun ShortsScreen(
                                 showShortComments = true
                             },
                         )
+                        ShortActionPill(
+                            icon = Icons.Rounded.Share,
+                            label = "Share",
+                            onClick = {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, "https://youtube.com/shorts/${item.id}")
+                                }
+                                context.startActivity(Intent.createChooser(share, "Share Short"))
+                            },
+                        )
                     }
                 }
+            }
+        }
+
+        // Minimal straight-line scrubbable progress bar flush at the bottom of Shorts
+        val progressFraction = (currentPosMs.toFloat() / currentDurMs.toFloat()).coerceIn(0f, 1f)
+        var scrubbingFraction by remember { mutableFloatStateOf(-1f) }
+        val displayedFraction = if (scrubbingFraction >= 0f) scrubbingFraction else progressFraction
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .height(14.dp)
+                .pointerInput(currentDurMs) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (scrubbingFraction >= 0f) {
+                                shortsPlayer.seekTo((scrubbingFraction * currentDurMs).toLong())
+                            }
+                            scrubbingFraction = -1f
+                        },
+                        onDragCancel = { scrubbingFraction = -1f },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            scrubbingFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        },
+                    )
+                },
+            contentAlignment = Alignment.BottomStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (scrubbingFraction >= 0f) 4.dp else 2.5.dp)
+                    .background(Color(0x55FFFFFF)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(displayedFraction)
+                        .height(if (scrubbingFraction >= 0f) 4.dp else 2.5.dp)
+                        .background(Color.White),
+                )
+            }
+        }
+
+        // Subtle "2x" badge on top when holding for 2x playback
+        androidx.compose.animation.AnimatedVisibility(
+            visible = isSpeed2x,
+            enter = androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 18.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xBB000000),
+            ) {
+                Text(
+                    text = "2x ▶▶",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                )
             }
         }
 
@@ -425,102 +619,49 @@ fun ShortsScreen(
                 .padding(14.dp),
         )
 
-        // In-place animated Comments overlay (~half screen) while the Short keeps playing!
+        // In-place animated Comments overlay (~half screen) ATTACHED FLUSH to bottom edge!
         androidx.compose.animation.AnimatedVisibility(
             visible = showShortComments,
             enter = androidx.compose.animation.slideInVertically(
                 initialOffsetY = { it },
-                animationSpec = androidx.compose.animation.core.spring(
-                    dampingRatio = 0.80f,
-                    stiffness = 380f,
-                ),
-            ) + androidx.compose.animation.fadeIn(),
+                animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.84f, stiffness = 380f),
+            ),
             exit = androidx.compose.animation.slideOutVertically(
                 targetOffsetY = { it },
                 animationSpec = androidx.compose.animation.core.spring(stiffness = 420f),
-            ) + androidx.compose.animation.fadeOut(),
+            ),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            ShortCommentsDrawer(
-                videoId = commentsVideoId,
-                repository = repository,
-                cache = cache,
-                onDismiss = { showShortComments = false },
-            )
-        }
-    }
-}
-
-@Composable
-private fun ShortCommentsDrawer(
-    videoId: String?,
-    repository: YouTubeRepository,
-    cache: AppStateCache,
-    onDismiss: () -> Unit,
-) {
-    var commentsKey by remember(videoId) { mutableStateOf<String?>(null) }
-    var keyLoading by remember(videoId) { mutableStateOf(true) }
-
-    LaunchedEffect(videoId) {
-        if (videoId.isNullOrBlank()) {
-            keyLoading = false
-            return@LaunchedEffect
-        }
-        keyLoading = true
-        val cached = cache.videoDetails[videoId]
-        if (cached != null) {
-            commentsKey = cached.commentsKey
-        } else {
-            val detail = runCatching { repository.loadVideoDetail(videoId) }.getOrNull()
-            if (detail != null) {
-                cache.videoDetails[videoId] = detail
-                commentsKey = detail.commentsKey
-            }
-        }
-        keyLoading = false
-    }
-
-    Surface(
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(420.dp)
-            .navigationBarsPadding(),
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Row(
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .height(430.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(MaterialTheme.colorScheme.outlineVariant)
-                )
-                Text(
-                    text = "Close",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onDismiss)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-            if (keyLoading) {
-                ExpressiveLoader(modifier = Modifier.fillMaxSize(), message = "Loading comments...")
-            } else {
-                app.velotube.android.ui.components.CommentsSheetContent(
-                    commentsKey = commentsKey,
-                    repository = repository,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 6.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Comments",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = { showShortComments = false }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close comments")
+                        }
+                    }
+                    CommentsSheetContent(
+                        commentsKey = commentsVideoId?.let { commentKeys[it] },
+                        repository = repository,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                    )
+                }
             }
         }
     }
@@ -532,11 +673,11 @@ private fun ShortsBackButton(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0x88141418),
+        shape = CircleShape,
+        color = Color(0x88000000),
         modifier = modifier
             .size(40.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(CircleShape)
             .clickable(onClick = onClick),
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -544,7 +685,7 @@ private fun ShortsBackButton(
                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "Back",
                 tint = Color.White,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(22.dp),
             )
         }
     }
@@ -554,21 +695,32 @@ private fun ShortsBackButton(
 private fun ShortActionPill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = Color(0x66181820),
+            shape = CircleShape,
+            color = if (highlighted) MaterialTheme.colorScheme.primary else Color(0x77000000),
             modifier = Modifier
-                .size(48.dp)
+                .size(46.dp)
+                .clip(CircleShape)
                 .clickable(onClick = onClick),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(24.dp))
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = if (highlighted) MaterialTheme.colorScheme.onPrimary else Color.White,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
         Spacer(Modifier.height(3.dp))
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = Color.White)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+        )
     }
 }

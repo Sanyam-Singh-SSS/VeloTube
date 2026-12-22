@@ -8,6 +8,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -138,6 +139,8 @@ fun WatchOverlay(
     var showCommentsSheet by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
+    var isSpeed2x by remember { mutableStateOf(false) }
+    var skipFeedbackText by remember { mutableStateOf<String?>(null) }
     var isLiked by remember(videoId) { mutableStateOf((detail?.likeStatus ?: 0) == 1) }
     var initialLiked by remember(videoId) { mutableStateOf((detail?.likeStatus ?: 0) == 1) }
     var isSubscribed by remember(videoId) { mutableStateOf(detail?.isSubscribed == true) }
@@ -289,6 +292,13 @@ fun WatchOverlay(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
         }
 
+        LaunchedEffect(skipFeedbackText) {
+            if (skipFeedbackText != null) {
+                delay(650L)
+                skipFeedbackText = null
+            }
+        }
+
         // Video touch/controls area sitting directly over the persistent root PlayerView
         Box(
             modifier = playerTouchModifier
@@ -303,7 +313,7 @@ fun WatchOverlay(
                                     onDragYChange(0f)
                                     onCenterStageChange(false)
                                 }
-                                // ONLY in normal top portrait mode: swipe UP enters Landscape Fullscreen!
+                                // ONLY in normal top portrait mode: swipe UP goes straight to Landscape Fullscreen!
                                 !isFullscreen && !centerStageMode && rawPlayerDragY < -95f -> {
                                     rawPlayerDragY = 0f
                                     onDragYChange(0f)
@@ -317,7 +327,6 @@ fun WatchOverlay(
                                 }
                                 // Swipe DOWN on video -> Minimize to miniplayer pill
                                 !isFullscreen && rawPlayerDragY > 120f -> {
-                                    // Keep dragY handed off smoothly to root minimize animation (no snap-back!)
                                     rawPlayerDragY = 0f
                                     onMinimize()
                                 }
@@ -332,20 +341,76 @@ fun WatchOverlay(
                             onDragYChange(0f)
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            rawPlayerDragY = (rawPlayerDragY + dragAmount).coerceIn(-220f, 900f)
+                            rawPlayerDragY = (rawPlayerDragY + dragAmount).coerceIn(-220f, 1100f)
                             if (!isFullscreen && rawPlayerDragY > 0f) {
                                 onDragYChange(rawPlayerDragY)
                             }
                         },
                     )
                 }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) { controlsVisible = !controlsVisible },
+                .pointerInput(videoId) {
+                    detectTapGestures(
+                        onTap = { controlsVisible = !controlsVisible },
+                        onDoubleTap = { offset ->
+                            if (offset.x < size.width / 2f) {
+                                playback.seekBy(-10_000L)
+                                skipFeedbackText = "« 10s"
+                            } else {
+                                playback.seekBy(10_000L)
+                                skipFeedbackText = "10s »"
+                            }
+                        },
+                        onLongPress = {
+                            isSpeed2x = true
+                            playback.player?.playbackParameters = androidx.media3.common.PlaybackParameters(2f)
+                        },
+                        onPress = {
+                            tryAwaitRelease()
+                            if (isSpeed2x) {
+                                isSpeed2x = false
+                                playback.player?.playbackParameters =
+                                    androidx.media3.common.PlaybackParameters(nowPlaying.speed)
+                            }
+                        },
+                    )
+                },
         ) {
             if (nowPlaying.isBuffering || isLoading) {
                 ExpressiveLoader(modifier = Modifier.align(Alignment.Center))
+            }
+
+            // Subtle "2x" badge at top when holding for 2x playback
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isSpeed2x,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+            ) {
+                Surface(shape = RoundedCornerShape(16.dp), color = Color(0xCC000000)) {
+                    Text(
+                        text = "2x ▶▶",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            // Double-tap seek feedback pill (-10s / +10s)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = skipFeedbackText != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                Surface(shape = RoundedCornerShape(20.dp), color = Color(0xBB000000)) {
+                    Text(
+                        text = skipFeedbackText.orEmpty(),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                    )
+                }
             }
 
             androidx.compose.animation.AnimatedVisibility(
@@ -372,7 +437,7 @@ fun WatchOverlay(
             ) {
                 Box(modifier = Modifier.fillMaxSize().background(Color(0x66000000))) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(
@@ -411,48 +476,50 @@ fun WatchOverlay(
                         }
                     }
 
+                    // Center controls shifted slightly higher so they NEVER overlap the bottom seekbar
                     Row(
-                        modifier = Modifier.align(Alignment.Center),
+                        modifier = Modifier.align(Alignment.Center).padding(bottom = 22.dp),
                         horizontalArrangement = Arrangement.spacedBy(24.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(
                             onClick = { playback.seekBy(-10_000L) },
-                            modifier = Modifier.size(48.dp).clip(CircleShape).background(Color(0x55000000)),
+                            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0x55000000)),
                         ) {
                             Icon(Icons.Rounded.Replay10, "Back 10s", tint = Color.White)
                         }
                         Surface(
-                            shape = RoundedCornerShape(24.dp),
+                            shape = RoundedCornerShape(22.dp),
                             color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(60.dp).clickable { playback.togglePlayPause() },
+                            modifier = Modifier.size(54.dp).clickable { playback.togglePlayPause() },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = if (nowPlaying.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                     contentDescription = "Play/Pause",
                                     tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(30.dp),
                                 )
                             }
                         }
                         IconButton(
                             onClick = { playback.seekBy(10_000L) },
-                            modifier = Modifier.size(48.dp).clip(CircleShape).background(Color(0x55000000)),
+                            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color(0x55000000)),
                         ) {
                             Icon(Icons.Rounded.Forward10, "Forward 10s", tint = Color.White)
                         }
                     }
 
-                    // Bottom seekbar + SponsorBlock markers + bottom-right FULLSCREEN button
+                    // Compact lower seekbar + chapter dividers + SponsorBlock markers + bottom-right Fullscreen button
                     val duration = nowPlaying.durationMs.coerceAtLeast(1L)
+                    val chapters = detail?.chapters.orEmpty()
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 10.dp, vertical = 0.dp),
                     ) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
+                        Box(modifier = Modifier.fillMaxWidth().height(26.dp)) {
                             Slider(
                                 value = nowPlaying.positionMs.toFloat().coerceIn(0f, duration.toFloat()),
                                 valueRange = 0f..duration.toFloat(),
@@ -462,8 +529,9 @@ fun WatchOverlay(
                                     activeTrackColor = MaterialTheme.colorScheme.primary,
                                     inactiveTrackColor = Color(0x66FFFFFF),
                                 ),
+                                modifier = Modifier.align(Alignment.Center),
                             )
-                            if (nowPlaying.sponsorSegments.isNotEmpty()) {
+                            if (nowPlaying.sponsorSegments.isNotEmpty() || chapters.isNotEmpty()) {
                                 Canvas(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -471,6 +539,7 @@ fun WatchOverlay(
                                         .align(Alignment.Center)
                                         .padding(horizontal = 10.dp),
                                 ) {
+                                    // SponsorBlock segments
                                     nowPlaying.sponsorSegments.forEach { seg ->
                                         val startX = (seg.startMs.toFloat() / duration) * size.width
                                         val endX = (seg.endMs.toFloat() / duration) * size.width
@@ -480,11 +549,22 @@ fun WatchOverlay(
                                             size = Size((endX - startX).coerceAtLeast(4f), size.height),
                                         )
                                     }
+                                    // Chapter start/end notch dividers
+                                    chapters.forEach { ch ->
+                                        if (ch.startMs > 0L) {
+                                            val x = (ch.startMs.toFloat() / duration) * size.width
+                                            drawRect(
+                                                color = Color(0xEE000000),
+                                                topLeft = Offset(x - 1.5f, -2f),
+                                                size = Size(3f, size.height + 4f),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
+                            modifier = Modifier.fillMaxWidth().padding(start = 6.dp, bottom = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -493,16 +573,15 @@ fun WatchOverlay(
                                 style = MaterialTheme.typography.labelSmall,
                             )
                             Spacer(Modifier.weight(1f))
-                            // Bottom-right Landscape Fullscreen button!
                             IconButton(
                                 onClick = { onFullscreenChange(!isFullscreen) },
-                                modifier = Modifier.size(36.dp),
+                                modifier = Modifier.size(32.dp),
                             ) {
                                 Icon(
                                     imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                                     contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
                                     tint = Color.White,
-                                    modifier = Modifier.size(24.dp),
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
@@ -642,24 +721,31 @@ fun WatchOverlay(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
+                                        val displayAuthor = d.author.takeIf { it.isNotBlank() }
+                                            ?: fallbackCard?.channelName?.takeIf { it.isNotBlank() }
+                                            ?: nowPlaying.channelName.takeIf { it.isNotBlank() }
+                                            ?: "Channel"
+                                        val displayChannelId = d.channelId ?: fallbackCard?.channelId
+                                        val displayAvatar = d.authorAvatarUrl
+                                            ?: app.velotube.android.data.ChannelAvatarCache.get(displayChannelId, displayAuthor)
                                         Box(
                                             modifier = Modifier
-                                                .size(42.dp)
+                                                .size(40.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.secondaryContainer)
-                                                .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                                .clickable { displayChannelId?.let { onChannelClick(it, displayAuthor) } },
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            if (!d.authorAvatarUrl.isNullOrBlank()) {
+                                            if (!displayAvatar.isNullOrBlank()) {
                                                 AsyncImage(
-                                                    model = d.authorAvatarUrl,
-                                                    contentDescription = d.author,
+                                                    model = displayAvatar,
+                                                    contentDescription = displayAuthor,
                                                     contentScale = ContentScale.Crop,
                                                     modifier = Modifier.fillMaxSize(),
                                                 )
                                             } else {
                                                 Text(
-                                                    text = d.author.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
+                                                    text = displayAuthor.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
                                                     style = MaterialTheme.typography.titleMedium,
                                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                 )
@@ -669,10 +755,10 @@ fun WatchOverlay(
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                                .clickable { displayChannelId?.let { onChannelClick(it, displayAuthor) } },
                                         ) {
                                             Text(
-                                                text = d.author.ifBlank { "Channel" },
+                                                text = displayAuthor,
                                                 style = MaterialTheme.typography.titleMedium,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
