@@ -146,6 +146,14 @@ fun VeloTubeRoot(
         onFullscreenChange(isFullscreen)
     }
 
+    // Apply preferred quality (default 720p) & codec (default H.264) live to ExoPlayer's DefaultTrackSelector
+    LaunchedEffect(settings.preferredQualityHeight, settings.preferredCodec) {
+        app.velotube.android.data.PlaybackEngine.applyPreferredTrackParams(
+            settings.preferredQualityHeight,
+            settings.preferredCodec,
+        )
+    }
+
     LaunchedEffect(playback.player, settings.sponsorBlockEnabled) {
         while (true) {
             playback.tick(settings.sponsorBlockEnabled)
@@ -213,31 +221,39 @@ fun VeloTubeRoot(
     val selectedAccount = accounts.firstOrNull { it.isSelected } ?: accounts.firstOrNull()
     val bottomChromeHeight = if (nowPlaying.videoId != null) 152.dp else 86.dp
 
-    // LOCKSTEP SHARED ANIMATION VALUES for BOTH the persistent PlayerView AND WatchOverlay!
-    // Video NEVER freezes at the top while controls animate down!
+    // SEAMLESS CONTINUOUS MINIMIZE ANIMATION (single unified progress — ZERO mid-way stall or pop!)
     val showWatch = watchExpanded && activeWatchId != null
+    val rawDragFraction = if (showWatch && !isInPipMode && !isFullscreen) {
+        (watchDragY / 1100f).coerceIn(0f, 0.72f)
+    } else 0f
+    val targetExpand = if (isInPipMode) 1f else if (showWatch) (1f - rawDragFraction) else 0f
     val expandProgress by animateFloatAsState(
-        targetValue = if (isInPipMode || showWatch) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
+        targetValue = targetExpand,
+        animationSpec = if (rawDragFraction > 0.01f) {
+            spring(dampingRatio = 0.92f, stiffness = 900f)
+        } else {
+            spring(dampingRatio = 0.86f, stiffness = 340f)
+        },
         label = "watch_expand_progress",
     )
-    val smoothDragY by animateFloatAsState(
-        targetValue = if (showWatch && !isInPipMode && !isFullscreen) watchDragY else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
-        label = "watch_drag_smooth",
-    )
+    // Clear leftover drag offset only once fully minimized
+    LaunchedEffect(showWatch, expandProgress) {
+        if (!showWatch && expandProgress < 0.05f && watchDragY != 0f) {
+            watchDragY = 0f
+        }
+    }
     val watchScale = if (isInPipMode || isFullscreen) {
         1f
     } else {
-        (0.84f + 0.16f * expandProgress) * (1f - (smoothDragY / 2400f)).coerceIn(0.88f, 1f)
+        (0.88f + 0.12f * expandProgress).coerceIn(0.88f, 1f)
     }
     val watchCorner by animateDpAsState(
         targetValue = if (isInPipMode || isFullscreen) 0.dp
-        else if (smoothDragY > 12f || expandProgress < 0.98f) 28.dp else 0.dp,
+        else ((1f - expandProgress) * 32f).coerceIn(0f, 28f).dp,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "watch_corner",
     )
-    val isSurfaceVisible = isInPipMode || expandProgress > 0.02f
+    val isSurfaceVisible = isInPipMode || expandProgress > 0.015f
 
     Box(
         modifier = Modifier
@@ -426,10 +442,11 @@ fun VeloTubeRoot(
                 .zIndex(if (isSurfaceVisible) 1f else -1f)
                 .graphicsLayer {
                     if (!isInPipMode) {
-                        translationY = (1f - expandProgress) * size.height * 0.85f + smoothDragY
+                        val travel = (size.height - 150.dp.toPx()).coerceAtLeast(0f)
+                        translationY = (1f - expandProgress) * travel
                         scaleX = watchScale
                         scaleY = watchScale
-                        alpha = expandProgress
+                        alpha = (expandProgress / 0.30f).coerceIn(0f, 1f)
                     }
                 }
                 .clip(RoundedCornerShape(watchCorner))

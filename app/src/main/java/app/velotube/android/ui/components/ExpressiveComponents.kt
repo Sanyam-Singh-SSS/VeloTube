@@ -261,7 +261,24 @@ fun ExpressiveVideoCard(
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            // Expressive channel logo avatar (falls back to monogram when unavailable)
+            // Expressive channel logo avatar (resolved via ChannelAvatarCache, falls back to monogram)
+            val resolvedAvatarState = androidx.compose.runtime.remember(video.channelId, video.channelName, channelAvatarUrl) {
+                androidx.compose.runtime.mutableStateOf(
+                    channelAvatarUrl ?: app.velotube.android.data.ChannelAvatarCache.get(video.channelId, video.channelName)
+                )
+            }
+            val resolvedAvatar = resolvedAvatarState.value
+            androidx.compose.runtime.LaunchedEffect(video.channelId, video.channelName, resolvedAvatar) {
+                if (resolvedAvatar.isNullOrBlank() && (!video.channelId.isNullOrBlank() || video.channelName.isNotBlank())) {
+                    kotlinx.coroutines.delay(150L)
+                    val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        app.velotube.android.data.ChannelAvatarCache.fetchAvatar(video.channelId, video.channelName)
+                    }
+                    if (!fetched.isNullOrBlank()) {
+                        resolvedAvatarState.value = fetched
+                    }
+                }
+            }
             val initial = video.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V"
             Box(
                 modifier = Modifier
@@ -271,11 +288,12 @@ fun ExpressiveVideoCard(
                     .clickable(enabled = onChannelClick != null) { onChannelClick?.invoke() },
                 contentAlignment = Alignment.Center,
             ) {
-                if (!channelAvatarUrl.isNullOrBlank()) {
+                if (!resolvedAvatar.isNullOrBlank()) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(channelAvatarUrl)
+                            .data(resolvedAvatar)
                             .size(120, 120)
+                            .crossfade(true)
                             .build(),
                         contentDescription = video.channelName,
                         contentScale = ContentScale.Crop,

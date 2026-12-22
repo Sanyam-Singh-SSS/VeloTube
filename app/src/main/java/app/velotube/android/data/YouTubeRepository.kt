@@ -12,6 +12,8 @@ import com.liskovsoft.youtubeapi.service.YouTubeServiceManager
 import io.reactivex.disposables.Disposable
 import io.reactivex.schedulers.Schedulers
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 enum class HomeCategory(val label: String) {
@@ -41,7 +43,11 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             title = rawTitle,
             channelName = authorName,
             channelId = channelId,
-            channelAvatarUrl = if (type == MediaItem.TYPE_CHANNEL) cardImageUrl else null,
+            channelAvatarUrl = if (type == MediaItem.TYPE_CHANNEL) {
+                cardImageUrl?.also { ChannelAvatarCache.put(channelId ?: id.toString(), authorName.ifBlank { rawTitle }, it) }
+            } else {
+                ChannelAvatarCache.get(channelId, authorName)
+            },
             subtitle = subtitleText,
             thumbnailUrl = cardImageUrl?.takeIf { it.isNotBlank() }
                 ?: backgroundImageUrl?.takeIf { it.isNotBlank() },
@@ -238,9 +244,12 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         withContext(Dispatchers.IO) {
             val raw = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
             val sections = raw.toFeedSections()
+            val avatar = ChannelAvatarCache.get(channelId, fallbackName)
+                ?: ChannelAvatarCache.fetchAvatar(channelId, fallbackName)
             ChannelInfo(
                 channelId = channelId,
                 name = fallbackName,
+                avatarUrl = avatar,
                 sections = sections,
             )
         }
@@ -254,44 +263,135 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         }.getOrDefault(emptyList())
     }
 
-    suspend fun loadVideoDetail(videoId: String): VideoDetail = withContext(Dispatchers.IO) {
-        val formatInfo: MediaItemFormatInfo? = runCatching {
+    fun currentPreferredHeight(): Int = preferencesStore.state.value.preferredQualityHeight
+    fun currentPreferredCodec(): VideoCodec = preferencesStore.state.value.preferredCodec
+
+    /**
+     * Fast stream-only loader (MeeTube-style): calls ONLY getFormatInfo so ExoPlayer starts
+     * buffering immediately while metadata, SponsorBlock, suggestions, and top comment load async.
+     */
+    suspend fun loadVideoStreamFast(videoId: String): VideoDetail? = withContext(Dispatchers.IO) {
+        val formatInfo: MediaItemFormatInfo = runCatching {
             service.mediaItemService.getFormatInfo(videoId)
         }.onFailure {
             Log.e("VeloTubeRepo", "getFormatInfo failed for $videoId", it)
-        }.getOrNull()
+        }.getOrNull() ?: return@withContext null
 
-        val metadata = runCatching {
-            service.mediaItemService.getMetadata(videoId)
-        }.getOrNull()
+        buildVideoDetail(videoId = videoId, formatInfo = formatInfo, metadata = null, sponsorSegments = emptyList())
+    }
 
-        val settings = preferencesStore.state.value
-        val sponsorSegments = if (settings.sponsorBlockEnabled) {
-            val categories = buildSet {
-                add(SponsorSegment.CATEGORY_SPONSOR)
-                add(SponsorSegment.CATEGORY_SELF_PROMO)
-                add(SponsorSegment.CATEGORY_INTERACTION)
-                if (settings.skipIntroOutro) {
-                    add(SponsorSegment.CATEGORY_INTRO)
-                    add(SponsorSegment.CATEGORY_OUTRO)
-                    add(SponsorSegment.CATEGORY_PREVIEW_RECAP)
+    suspend fun loadTopComment(commentsKey: String): CommentData? = withContext(Dispatchers.IO) {
+        runCatching {
+            service.commentsService.getCommentsObserve(commentsKey).blockingFirst()
+                ?.comments?.firstOrNull { !it.isEmpty }
+                ?.let { c ->
+                    CommentData(
+                        id = c.id ?: "top-0",
+                        authorName = c.authorName.orEmpty().ifBlank { "User" },
+                        authorPhoto = c.authorPhoto,
+                        message = c.message.orEmpty(),
+                        publishedDate = c.publishedDate,
+                        likeCount = c.likeCount,
+                        replyCount = c.replyCount,
+                        isLiked = c.isLiked,
+                        nestedCommentsKey = c.nestedCommentsKey,
+                    )
                 }
+        }.getOrNull()
+    }
+
+    suspend fun loadVideoDetail(videoId: String, existingStream: VideoDetail? = null): VideoDetail =
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+            val settings = preferencesStore.state.value
+            val metadataDeferred = async {
+                runCatching { service.mediaItemService.getMetadata(videoId) }.getOrNull()
             }
-            runCatching {
-                service.mediaItemService.getSponsorSegments(videoId, categories)
-                    ?.map {
-                        SponsorSegmentData(
-                            startMs = it.startMs,
-                            endMs = it.endMs,
-                            category = it.category.orEmpty(),
-                            action = it.action.orEmpty(),
-                        )
-                    }.orEmpty()
-            }.getOrDefault(emptyList())
-        } else {
-            emptyList()
+            val sponsorDeferred = async {
+                if (settings.sponsorBlockEnabled) {
+                    val categories = buildSet {
+                        add(SponsorSegment.CATEGORY_SPONSOR)
+                        add(SponsorSegment.CATEGORY_SELF_PROMO)
+                        add(SponsorSegment.CATEGORY_INTERACTION)
+                        if (settings.skipIntroOutro) {
+                            add(SponsorSegment.CATEGORY_INTRO)
+                            add(SponsorSegment.CATEGORY_OUTRO)
+                            add(SponsorSegment.CATEGORY_PREVIEW_RECAP)
+                        }
+                    }
+                    runCatching {
+                        service.mediaItemService.getSponsorSegments(videoId, categories)
+                            ?.map {
+                                SponsorSegmentData(
+                                    startMs = it.startMs,
+                                    endMs = it.endMs,
+                                    category = it.category.orEmpty(),
+                                    action = it.action.orEmpty(),
+                                )
+                            }.orEmpty()
+                    }.getOrDefault(emptyList())
+                } else emptyList()
+            }
+            val formatInfo = if (existingStream == null) {
+                runCatching { service.mediaItemService.getFormatInfo(videoId) }
+                    .onFailure { Log.e("VeloTubeRepo", "getFormatInfo failed for $videoId", it) }
+                    .getOrNull()
+            } else null
+
+            val metadata = metadataDeferred.await()
+            val sponsorSegments = sponsorDeferred.await()
+
+            val detail = if (existingStream != null) {
+                val suggestions = metadata?.suggestions
+                    ?.flatMap { it.mediaItems.orEmpty() }
+                    ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
+                    ?.filter { it.isValidFeedCard() && it.id != videoId }
+                    .orEmpty()
+                val chapters = metadata?.chapters?.map {
+                    ChapterData(
+                        title = it.title.orEmpty(),
+                        startMs = it.startTimeMs,
+                        thumbnailUrl = it.cardImageUrl,
+                    )
+                }.orEmpty()
+                existingStream.copy(
+                    title = metadata?.title?.takeIf { it.isNotBlank() } ?: existingStream.title,
+                    author = metadata?.author?.takeIf { it.isNotBlank() } ?: existingStream.author,
+                    authorAvatarUrl = metadata?.authorImageUrl ?: existingStream.authorAvatarUrl,
+                    channelId = metadata?.channelId ?: existingStream.channelId,
+                    subscriberCount = metadata?.subscriberCount,
+                    viewCount = metadata?.viewCount ?: existingStream.viewCount,
+                    likeCount = metadata?.likeCount,
+                    dislikeCount = metadata?.dislikeCount?.takeIf { it.isNotBlank() },
+                    publishedDate = metadata?.publishedDate ?: existingStream.publishedDate,
+                    description = metadata?.description ?: existingStream.description,
+                    isSubscribed = metadata?.isSubscribed == true,
+                    likeStatus = metadata?.likeStatus ?: 0,
+                    durationMs = (metadata?.durationMs ?: 0L).takeIf { it > 0 } ?: existingStream.durationMs,
+                    commentsKey = metadata?.commentsKey,
+                    chapters = chapters,
+                    suggestions = suggestions,
+                    sponsorSegments = sponsorSegments,
+                    nextVideo = metadata?.nextVideo?.let { runCatching { it.toVideoCard() }.getOrNull() },
+                )
+            } else {
+                buildVideoDetail(videoId, formatInfo, metadata, sponsorSegments)
+            }
+
+            if (!detail.authorAvatarUrl.isNullOrBlank()) {
+                ChannelAvatarCache.put(detail.channelId, detail.author, detail.authorAvatarUrl)
+            }
+            detail
+            }
         }
 
+    private fun buildVideoDetail(
+        videoId: String,
+        formatInfo: MediaItemFormatInfo?,
+        metadata: com.liskovsoft.mediaserviceinterfaces.data.MediaItemMetadata?,
+        sponsorSegments: List<SponsorSegmentData>,
+    ): VideoDetail {
+        val settings = preferencesStore.state.value
         val dislikeCount = runCatching {
             metadata?.dislikeCount?.takeIf { it.isNotBlank() }
         }.getOrNull()
@@ -308,6 +408,14 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
                 VideoCodec.AUTO -> true
             }
         }
+
+        // Capture SmartTube MPD manifest XML FIRST (MeeTube primary DASH playback path!)
+        val mpdXml: String? = if (formatInfo?.containsDashFormats() == true) {
+            runCatching {
+                formatInfo.createMpdStream()?.bufferedReader()?.use { it.readText() }
+                    ?.takeIf { it.contains("<MPD") }
+            }.getOrNull()
+        } else null
 
         // Pick best audio stream from adaptiveFormats (prefer AAC/mp4a for OMX.qcom hardware stability)
         val bestAudioUrl: String? = formatInfo?.adaptiveFormats
@@ -330,40 +438,38 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             return match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         }
 
-        // Extract ALL adaptive DASH video formats (144p–4K — H.264 / VP9 / AV1)
+        // Extract adaptive video formats for fallback/display before ExoPlayer parses the MPD
         val adaptiveQualities = buildList {
-            if (!bestAudioUrl.isNullOrBlank()) {
-                formatInfo?.adaptiveFormats?.forEach { fmt ->
-                    val url = fmt.url ?: return@forEach
-                    val mime = fmt.mimeType.orEmpty()
-                    if (!mime.startsWith("video/", ignoreCase = true)) return@forEach
-                    val h = parseHeight(fmt.height, fmt.qualityLabel)
-                    if (h <= 0) return@forEach
-                    val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() } ?: "${h}p"
-                    val codecTag = when {
-                        mime.contains("avc", ignoreCase = true) -> "H.264"
-                        mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true) -> "VP9"
-                        mime.contains("av01", ignoreCase = true) -> "AV1"
-                        else -> ""
-                    }
-                    val label = if (codecTag.isNotEmpty() && !baseLabel.contains(codecTag, ignoreCase = true)) {
-                        "$baseLabel · $codecTag"
-                    } else baseLabel
-                    add(
-                        StreamQualityOption(
-                            label = label,
-                            height = h,
-                            url = url,
-                            audioUrl = bestAudioUrl,
-                            mimeType = mime,
-                            isDash = true,
-                        )
-                    )
+            formatInfo?.adaptiveFormats?.forEach { fmt ->
+                val url = fmt.url ?: return@forEach
+                val mime = fmt.mimeType.orEmpty()
+                if (!mime.startsWith("video/", ignoreCase = true)) return@forEach
+                val h = parseHeight(fmt.height, fmt.qualityLabel)
+                if (h <= 0) return@forEach
+                val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() } ?: "${h}p"
+                val codecTag = when {
+                    mime.contains("avc", ignoreCase = true) -> "H.264"
+                    mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true) -> "VP9"
+                    mime.contains("av01", ignoreCase = true) -> "AV1"
+                    else -> ""
                 }
+                val label = if (codecTag.isNotEmpty() && !baseLabel.contains(codecTag, ignoreCase = true)) {
+                    "$baseLabel · $codecTag"
+                } else baseLabel
+                add(
+                    StreamQualityOption(
+                        label = label,
+                        height = h,
+                        url = url,
+                        audioUrl = bestAudioUrl,
+                        mimeType = mime,
+                        isDash = true,
+                    )
+                )
             }
         }
 
-        // Also include progressive formats (usually 360p MP4 H.264) as universal fallback
+        // Progressive formats (usually 360p MP4 H.264) as universal fallback
         val progressiveQualities = buildList {
             formatInfo?.urlFormats?.forEach { fmt ->
                 val url = fmt.url ?: return@forEach
@@ -383,14 +489,6 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
                 )
             }
         }
-
-        // Capture SmartTube MPD manifest XML if adaptiveFormats are present (MeeTube-style DASH fallback)
-        val mpdXml: String? = if (formatInfo?.containsDashFormats() == true) {
-            runCatching {
-                formatInfo.createMpdStream()?.bufferedReader()?.use { it.readText() }
-                    ?.takeIf { it.contains("<MPD") }
-            }.getOrNull()
-        } else null
 
         val qualities = (adaptiveQualities + progressiveQualities)
             .distinctBy { it.label }
@@ -423,28 +521,7 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             )
         }.orEmpty()
 
-        // Pre-fetch the top comment quietly for Watch screen preview (without opening comments)
-        val firstComment: CommentData? = metadata?.commentsKey?.takeIf { it.isNotBlank() }?.let { cKey ->
-            runCatching {
-                service.commentsService.getCommentsObserve(cKey).blockingFirst()
-                    ?.comments?.firstOrNull { !it.isEmpty }
-                    ?.let { c ->
-                        CommentData(
-                            id = c.id ?: "top-0",
-                            authorName = c.authorName.orEmpty().ifBlank { "User" },
-                            authorPhoto = c.authorPhoto,
-                            message = c.message.orEmpty(),
-                            publishedDate = c.publishedDate,
-                            likeCount = c.likeCount,
-                            replyCount = c.replyCount,
-                            isLiked = c.isLiked,
-                            nestedCommentsKey = c.nestedCommentsKey,
-                        )
-                    }
-            }.getOrNull()
-        }
-
-        VideoDetail(
+        return VideoDetail(
             videoId = videoId,
             title = metadata?.title?.takeIf { it.isNotBlank() }
                 ?: formatInfo?.title.orEmpty().ifBlank { "Untitled" },
@@ -474,19 +551,13 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             defaultStreamUrl = chosenOption?.url ?: hlsUrl ?: dashUrl,
             defaultAudioUrl = chosenOption?.audioUrl,
             mpdXml = mpdXml,
-            firstComment = firstComment,
+            firstComment = null,
             nextVideo = metadata?.nextVideo?.let { runCatching { it.toVideoCard() }.getOrNull() },
         )
     }
 
     suspend fun getChannelAvatar(channelId: String): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            val ch = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
-            ch.asSequence()
-                .flatMap { it.mediaItems.orEmpty().asSequence() }
-                .firstOrNull { it.type == MediaItem.TYPE_CHANNEL && !it.cardImageUrl.isNullOrBlank() }
-                ?.cardImageUrl
-        }.getOrNull()
+        ChannelAvatarCache.fetchAvatar(channelId, null)
     }
 
     suspend fun getQuickStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {

@@ -47,6 +47,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -217,6 +218,10 @@ fun ShortsScreen(
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // 1. SINGLE PERSISTENT PlayerView outside VerticalPager (never detached/recreated on swipe!)
+        // Moves 1:1 continuously with the active Short's UI using graphicsLayer translationY!
+        val activePage = pagerState.settledPage
+        val continuousOffset = (activePage - pagerState.currentPage) - pagerState.currentPageOffsetFraction
+
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -237,7 +242,10 @@ fun ShortsScreen(
             },
             modifier = Modifier
                 .fillMaxSize()
-                .alpha(if (isVideoReady) 1f else 0f),
+                .graphicsLayer {
+                    translationY = continuousOffset * size.height
+                    alpha = if (isVideoReady) 1f else 0f
+                },
         )
 
         // 2. VerticalPager renders ONLY lightweight thumbnails & overlays (zero PlayerViews inside!)
@@ -314,6 +322,20 @@ fun ShortsScreen(
                                 item.channelId?.let { onChannelClick(it, item.channelName) }
                             },
                         ) {
+                            var shortAvatar by remember(item.channelId, item.channelName) {
+                                mutableStateOf(
+                                    item.channelAvatarUrl
+                                        ?: app.velotube.android.data.ChannelAvatarCache.get(item.channelId, item.channelName)
+                                )
+                            }
+                            LaunchedEffect(item.channelId, item.channelName, shortAvatar) {
+                                if (shortAvatar.isNullOrBlank() && (!item.channelId.isNullOrBlank() || item.channelName.isNotBlank())) {
+                                    val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        app.velotube.android.data.ChannelAvatarCache.fetchAvatar(item.channelId, item.channelName)
+                                    }
+                                    if (!fetched.isNullOrBlank()) shortAvatar = fetched
+                                }
+                            }
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
@@ -321,11 +343,20 @@ fun ShortsScreen(
                                     .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    text = item.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                )
+                                if (!shortAvatar.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = shortAvatar,
+                                        contentDescription = item.channelName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Text(
+                                        text = item.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(

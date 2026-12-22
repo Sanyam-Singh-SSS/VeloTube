@@ -2,26 +2,36 @@ package app.velotube.android.data
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.dash.DefaultDashChunkSource
+import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
+import java.io.ByteArrayInputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class NowPlayingState(
     val videoId: String? = null,
@@ -33,25 +43,40 @@ data class NowPlayingState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val speed: Float = 1f,
-    val activeQualityLabel: String = "720p · H.264",
+    val activeQualityLabel: String = "Auto",
+    val availableQualities: List<StreamQualityOption> = emptyList(),
     val lastSkippedLabel: String? = null,
     val sponsorSegments: List<SponsorSegmentData> = emptyList(),
 )
 
 /**
- * Single persistent ExoPlayer + MediaSource engine for Watch playback.
- * Keeps hardware decoding (OMX.qcom) default while reusing one ExoPlayer + one Surface
- * across all video switches, portrait/center-stage transitions, and miniplayer states
- * to avoid MediaCodec.setOutputSurface() stalls/crashes on legacy Qualcomm ROMs.
+ * Single persistent ExoPlayer + MediaSource engine for Watch playback (MeeTube-style DASH MPD).
+ *
+ * - Builds real DASH manifests via DashManifestParser + DashMediaSource from SmartTube's
+ *   MediaItemFormatInfo.createMpdStream() so ALL resolutions (144p–4K) and codecs (H.264/VP9/AV1)
+ *   play adaptively with proper byte-range SegmentBase init/index headers.
+ * - Uses DefaultTrackSelector to enforce preferred max height (default 720p) and codec
+ *   (default H.264 / video/avc), and allows instant quality switching via TrackSelectionOverride
+ *   without reloading or resetting position.
+ * - Keeps hardware decoding (OMX.qcom) default while reusing one ExoPlayer + one Surface
+ *   across all video switches, portrait/center-stage transitions, and miniplayer states.
  */
 @OptIn(UnstableApi::class)
 object PlaybackEngine {
+    private const val TAG = "VeloTubePlayer"
+    private val GENERATED_MPD_URI: Uri = Uri.parse("https://velotube.local/generated.mpd")
+    private val generatedSourceIds = AtomicInteger(1)
+
     @Volatile
     private var sharedPlayer: ExoPlayer? = null
 
+    @Volatile
+    var trackSelector: DefaultTrackSelector? = null
+        private set
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
@@ -67,11 +92,27 @@ object PlaybackEngine {
         synchronized(this) {
             sharedPlayer?.let { return it }
             val appCtx = context.applicationContext
+            ChannelAvatarCache.init(appCtx)
+
+            val selector = DefaultTrackSelector(appCtx).apply {
+                // Default: 720p H.264 (updated live when preferences load or change)
+                setParameters(
+                    buildUponParameters()
+                        .setMaxVideoSize(Int.MAX_VALUE, 720)
+                        .setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)
+                        .setForceHighestSupportedBitrate(false)
+                        .build()
+                )
+            }
+            trackSelector = selector
+
             val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(12_000, 45_000, 1_500, 3_000)
+                .setBufferDurationsMs(10_000, 45_000, 1_000, 2_500)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
+
             val player = ExoPlayer.Builder(appCtx)
+                .setTrackSelector(selector)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(
@@ -88,36 +129,129 @@ object PlaybackEngine {
         }
     }
 
+    fun applyPreferredTrackParams(maxHeight: Int, codec: VideoCodec) {
+        val selector = trackSelector ?: return
+        val effectiveHeight = if (maxHeight > 0) maxHeight else Int.MAX_VALUE
+        val builder = selector.buildUponParameters()
+            .setMaxVideoSize(Int.MAX_VALUE, effectiveHeight)
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        when (codec) {
+            VideoCodec.H264 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)
+            VideoCodec.VP9 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_VP9)
+            VideoCodec.AV1 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_AV1)
+            VideoCodec.AUTO -> builder.setPreferredVideoMimeTypes()
+        }
+        selector.setParameters(builder.build())
+    }
+
+    /**
+     * Builds a DASH MediaSource directly from SmartTube's generated MPD XML (MeeTube pattern).
+     * Returns null if parsing fails or if the manifest is dynamic/live.
+     */
+    fun buildDashSourceFromMpd(
+        mpdXml: String,
+        title: String,
+        artist: String,
+        artworkUrl: String? = null,
+    ): MediaSource? {
+        return try {
+            // Skip dynamic live manifests here — caller uses HLS or remote dashManifestUrl
+            if (mpdXml.contains("type=\"dynamic\"", ignoreCase = true)) {
+                return null
+            }
+            val parser = DashManifestParser()
+            val manifest = parser.parse(
+                GENERATED_MPD_URI,
+                ByteArrayInputStream(mpdXml.toByteArray(Charsets.UTF_8)),
+            )
+            val meta = MediaMetadata.Builder()
+                .setTitle(title)
+                .setArtist(artist)
+                .apply { artworkUrl?.let { setArtworkUri(Uri.parse(it)) } }
+                .build()
+            val item = MediaItem.Builder()
+                .setMediaId("velotube-dash-${generatedSourceIds.incrementAndGet()}")
+                .setUri(GENERATED_MPD_URI)
+                .setMimeType(MimeTypes.APPLICATION_MPD)
+                .setMediaMetadata(meta)
+                .build()
+            DashMediaSource.Factory(
+                DefaultDashChunkSource.Factory(dataSourceFactory),
+                null,
+            ).createMediaSource(manifest, item)
+        } catch (t: Throwable) {
+            Log.w(TAG, "buildDashSourceFromMpd failed, falling back", t)
+            null
+        }
+    }
+
     fun buildMediaSource(
         mediaId: String,
         title: String,
         artist: String,
-        videoUrl: String,
+        videoUrl: String?,
         audioUrl: String?,
+        mpdXml: String? = null,
+        hlsUrl: String? = null,
+        dashUrl: String? = null,
         artworkUrl: String? = null,
-    ): MediaSource {
+    ): MediaSource? {
+        // 1. Primary path (MeeTube): Generated MPD DASH manifest -> ALL qualities & codecs!
+        if (!mpdXml.isNullOrBlank()) {
+            buildDashSourceFromMpd(mpdXml, title, artist, artworkUrl)?.let { return it }
+        }
+
         val meta = MediaMetadata.Builder()
             .setTitle(title)
             .setArtist(artist)
             .apply { artworkUrl?.let { setArtworkUri(Uri.parse(it)) } }
             .build()
 
-        val videoItem = MediaItem.Builder()
-            .setMediaId(mediaId)
-            .setUri(videoUrl)
-            .setMediaMetadata(meta)
-            .build()
-
-        // Use MergingMediaSource when we have separate adaptive DASH video + audio URLs (480p–4K, H.264/VP9/AV1)
-        return if (!audioUrl.isNullOrBlank()) {
-            val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(videoItem)
-            val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(audioUrl))
-            MergingMediaSource(true, true, videoSource, audioSource)
-        } else {
-            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(videoItem)
+        // 2. Remote DASH manifest URL (e.g. live streams)
+        if (!dashUrl.isNullOrBlank()) {
+            val item = MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(dashUrl)
+                .setMimeType(MimeTypes.APPLICATION_MPD)
+                .setMediaMetadata(meta)
+                .build()
+            return DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
         }
+
+        // 3. HLS manifest URL (live streams / fallback)
+        if (!hlsUrl.isNullOrBlank()) {
+            val item = MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(hlsUrl)
+                .setMimeType(MimeTypes.APPLICATION_M3U8)
+                .setMediaMetadata(meta)
+                .build()
+            return DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item)
+        }
+
+        // 4. Separate adaptive video + audio URLs via MergingMediaSource
+        if (!videoUrl.isNullOrBlank() && !audioUrl.isNullOrBlank()) {
+            val videoItem = MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(videoUrl)
+                .setMediaMetadata(meta)
+                .build()
+            val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(videoItem)
+            val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(MediaItem.fromUri(audioUrl))
+            return MergingMediaSource(true, true, videoSource, audioSource)
+        }
+
+        // 5. Progressive URL fallback
+        if (!videoUrl.isNullOrBlank()) {
+            val videoItem = MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(videoUrl)
+                .setMediaMetadata(meta)
+                .build()
+            return DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(videoItem)
+        }
+
+        return null
     }
 
     fun safeStopAndClear(player: Player?) {
@@ -135,24 +269,107 @@ class PlaybackStateHolder {
     val state: StateFlow<NowPlayingState> = _state.asStateFlow()
 
     var player: ExoPlayer? = null
+        set(value) {
+            field?.removeListener(trackListener)
+            field = value
+            value?.addListener(trackListener)
+        }
+
     private var lastSkippedStartMs: Long = -1L
+
+    private val trackListener = object : Player.Listener {
+        override fun onTracksChanged(tracks: Tracks) {
+            syncTracksFromPlayer(tracks)
+        }
+    }
+
+    private fun formatCodecTag(mime: String?, codecs: String?): String {
+        val m = mime.orEmpty().lowercase()
+        val c = codecs.orEmpty().lowercase()
+        return when {
+            m.contains("avc") || c.startsWith("avc") -> "H.264"
+            m.contains("vp9") || c.startsWith("vp09") || c.startsWith("vp9") -> "VP9"
+            m.contains("av01") || c.startsWith("av01") -> "AV1"
+            else -> ""
+        }
+    }
+
+    private fun syncTracksFromPlayer(tracks: Tracks) {
+        val options = mutableListOf<StreamQualityOption>()
+        var selectedLabel: String? = null
+
+        tracks.groups.forEachIndexed { gIdx, group ->
+            if (group.type != C.TRACK_TYPE_VIDEO) return@forEachIndexed
+            for (tIdx in 0 until group.length) {
+                if (!group.isTrackSupported(tIdx)) continue
+                val fmt = group.getTrackFormat(tIdx)
+                val h = fmt.height
+                if (h <= 0) continue
+                val fps = if (fmt.frameRate > 0f) fmt.frameRate.toInt() else 0
+                val fpsSuffix = if (fps >= 48) "60" else ""
+                val codecTag = formatCodecTag(fmt.sampleMimeType, fmt.codecs)
+                val label = if (codecTag.isNotEmpty()) "${h}p$fpsSuffix · $codecTag" else "${h}p$fpsSuffix"
+                val isSel = group.isTrackSelected(tIdx)
+                if (isSel) selectedLabel = label
+                options.add(
+                    StreamQualityOption(
+                        label = label,
+                        height = h,
+                        mimeType = fmt.sampleMimeType.orEmpty(),
+                        isDash = true,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        fps = fps,
+                        isSelected = isSel,
+                    )
+                )
+            }
+        }
+
+        if (options.isNotEmpty()) {
+            // Keep selected track if duplicates share same label
+            val deduped = options
+                .sortedWith(
+                    compareByDescending<StreamQualityOption> { it.isSelected }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.fps }
+                )
+                .distinctBy { it.label }
+                .sortedWith(
+                    compareByDescending<StreamQualityOption> { it.height }
+                        .thenByDescending { it.fps }
+                        .thenBy { it.label }
+                )
+            _state.value = _state.value.copy(
+                availableQualities = deduped,
+                activeQualityLabel = selectedLabel ?: _state.value.activeQualityLabel,
+            )
+        }
+    }
 
     fun bindVideo(
         detail: VideoDetail,
-        streamUrl: String,
+        streamUrl: String?,
         audioUrl: String?,
+        preferredHeight: Int = 720,
+        preferredCodec: VideoCodec = VideoCodec.H264,
         qualityLabel: String = "Auto",
         artworkUrl: String? = null,
     ) {
         val p = player ?: return
+        PlaybackEngine.applyPreferredTrackParams(preferredHeight, preferredCodec)
+
         val source = PlaybackEngine.buildMediaSource(
             mediaId = detail.videoId,
             title = detail.title,
             artist = detail.author,
             videoUrl = streamUrl,
             audioUrl = audioUrl,
+            mpdXml = detail.mpdXml,
+            hlsUrl = detail.hlsUrl,
+            dashUrl = detail.dashUrl,
             artworkUrl = artworkUrl,
-        )
+        ) ?: return
 
         lastSkippedStartMs = -1L
         // Reuse the SAME ExoPlayer & Surface — just swap media source & prepare!
@@ -171,27 +388,91 @@ class PlaybackStateHolder {
             durationMs = detail.durationMs,
             speed = p.playbackParameters.speed,
             activeQualityLabel = qualityLabel,
+            availableQualities = detail.qualities,
             sponsorSegments = detail.sponsorSegments,
         )
     }
 
+    /**
+     * Updates title/author/metadata/sponsorSegments once async metadata finishes loading,
+     * without interrupting active playback!
+     */
+    fun patchMetadata(
+        title: String? = null,
+        channelName: String? = null,
+        durationMs: Long = 0L,
+        sponsorSegments: List<SponsorSegmentData>? = null,
+    ) {
+        val cur = _state.value
+        _state.value = cur.copy(
+            title = title?.takeIf { it.isNotBlank() } ?: cur.title,
+            channelName = channelName?.takeIf { it.isNotBlank() } ?: cur.channelName,
+            durationMs = if (durationMs > 0L) durationMs else cur.durationMs,
+            sponsorSegments = sponsorSegments ?: cur.sponsorSegments,
+        )
+    }
+
+    /**
+     * Instant quality switch using TrackSelectionOverride for DASH tracks (zero reload, zero restart),
+     * falling back to media source swap only for legacy progressive URLs.
+     */
     fun switchQuality(option: StreamQualityOption) {
         val p = player ?: return
-        val pos = p.currentPosition.coerceAtLeast(0L)
-        val wasPlaying = p.playWhenReady
+        val selector = PlaybackEngine.trackSelector
         val cur = _state.value
-        val source = PlaybackEngine.buildMediaSource(
-            mediaId = cur.videoId.orEmpty(),
-            title = cur.title,
-            artist = cur.channelName,
-            videoUrl = option.url,
-            audioUrl = option.audioUrl,
-            artworkUrl = cur.thumbnailUrl,
+
+        if (option.groupIndex >= 0 && option.trackIndex >= 0 && selector != null) {
+            val group = p.currentTracks.groups.getOrNull(option.groupIndex)
+            if (group != null && group.type == C.TRACK_TYPE_VIDEO && option.trackIndex < group.length) {
+                val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(option.trackIndex))
+                selector.setParameters(
+                    selector.buildUponParameters()
+                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                        .addOverride(override)
+                        .build()
+                )
+                _state.value = cur.copy(
+                    activeQualityLabel = option.label,
+                    availableQualities = cur.availableQualities.map {
+                        it.copy(isSelected = it.label == option.label)
+                    },
+                )
+                return
+            }
+        }
+
+        if (option.url.isNotBlank()) {
+            val pos = p.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = p.playWhenReady
+            val source = PlaybackEngine.buildMediaSource(
+                mediaId = cur.videoId.orEmpty(),
+                title = cur.title,
+                artist = cur.channelName,
+                videoUrl = option.url,
+                audioUrl = option.audioUrl,
+                artworkUrl = cur.thumbnailUrl,
+            ) ?: return
+            p.setMediaSource(source, pos)
+            p.prepare()
+            p.playWhenReady = wasPlaying
+            _state.value = cur.copy(
+                activeQualityLabel = option.label,
+                availableQualities = cur.availableQualities.map {
+                    it.copy(isSelected = it.label == option.label)
+                },
+            )
+        }
+    }
+
+    /** Resets quality selection back to Auto with preferred max height & codec. */
+    fun resetQualityToAuto(maxHeight: Int, codec: VideoCodec) {
+        PlaybackEngine.applyPreferredTrackParams(maxHeight, codec)
+        val cur = _state.value
+        _state.value = cur.copy(
+            activeQualityLabel = "Auto (${if (maxHeight > 0) "${maxHeight}p" else "Max"})",
+            availableQualities = cur.availableQualities.map { it.copy(isSelected = false) },
         )
-        p.setMediaSource(source, pos)
-        p.prepare()
-        p.playWhenReady = wasPlaying
-        _state.value = cur.copy(activeQualityLabel = option.label)
     }
 
     fun setThumbnail(url: String?) {

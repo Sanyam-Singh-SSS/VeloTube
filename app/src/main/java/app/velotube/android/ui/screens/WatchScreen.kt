@@ -163,34 +163,64 @@ fun WatchOverlay(
 
         isLoading = true
         errorMsg = null
-        runCatching { repository.loadVideoDetail(videoId) }
-            .onSuccess { d ->
-                cache.videoDetails[videoId] = d
-                detail = d
-                isLiked = d.likeStatus == 1
-                initialLiked = d.likeStatus == 1
-                isSubscribed = d.isSubscribed
-                if (!d.channelId.isNullOrBlank() && !d.authorAvatarUrl.isNullOrBlank()) {
-                    cache.channelAvatars[d.channelId] = d.authorAvatarUrl
-                }
-                val url = d.defaultStreamUrl
-                if (url != null) {
-                    val label = d.qualities.firstOrNull { it.url == url }?.label ?: "720p · H.264"
-                    playback.bindVideo(
-                        detail = d,
-                        streamUrl = url,
-                        audioUrl = d.defaultAudioUrl,
-                        qualityLabel = label,
-                        artworkUrl = fallbackCard?.thumbnailUrl,
+        val prefHeight = repository.currentPreferredHeight()
+        val prefCodec = repository.currentPreferredCodec()
+
+        // Step 1 (FAST): Fetch formatInfo only so ExoPlayer starts buffering IMMEDIATELY (MeeTube-style)
+        val fastStream = runCatching { repository.loadVideoStreamFast(videoId) }
+            .onFailure { err -> errorMsg = err.message ?: "Failed to load video." }
+            .getOrNull()
+
+        if (fastStream != null) {
+            detail = fastStream
+            cache.videoDetails[videoId] = fastStream
+            isLoading = false
+            val initialLabel = "Auto (${if (prefHeight > 0) "${prefHeight}p" else "Max"})"
+            playback.bindVideo(
+                detail = fastStream,
+                streamUrl = fastStream.defaultStreamUrl,
+                audioUrl = fastStream.defaultAudioUrl,
+                preferredHeight = prefHeight,
+                preferredCodec = prefCodec,
+                qualityLabel = initialLabel,
+                artworkUrl = fallbackCard?.thumbnailUrl,
+            )
+
+            // Step 2: Enrich metadata, SponsorBlock, suggestions & chapters in parallel without blocking video
+            runCatching { repository.loadVideoDetail(videoId, existingStream = fastStream) }
+                .onSuccess { enriched ->
+                    cache.videoDetails[videoId] = enriched
+                    detail = enriched
+                    isLiked = enriched.likeStatus == 1
+                    initialLiked = enriched.likeStatus == 1
+                    isSubscribed = enriched.isSubscribed
+                    if (!enriched.channelId.isNullOrBlank() && !enriched.authorAvatarUrl.isNullOrBlank()) {
+                        cache.channelAvatars[enriched.channelId] = enriched.authorAvatarUrl
+                    }
+                    playback.patchMetadata(
+                        title = enriched.title,
+                        channelName = enriched.author,
+                        durationMs = enriched.durationMs,
+                        sponsorSegments = enriched.sponsorSegments,
                     )
-                } else {
-                    errorMsg = "No playable stream returned for this video."
+
+                    // Step 3: Quietly fetch the first comment for the preview card
+                    val cKey = enriched.commentsKey
+                    if (!cKey.isNullOrBlank()) {
+                        scope.launch {
+                            val top = repository.loadTopComment(cKey)
+                            if (top != null) {
+                                val withComment = (cache.videoDetails[videoId] ?: enriched).copy(firstComment = top)
+                                cache.videoDetails[videoId] = withComment
+                                detail = withComment
+                            }
+                        }
+                    }
                 }
-            }
-            .onFailure { err ->
-                errorMsg = err.message ?: "Failed to load video."
-            }
-        isLoading = false
+        } else {
+            if (errorMsg == null) errorMsg = "No playable stream returned for this video."
+            isLoading = false
+        }
     }
 
     LaunchedEffect(controlsVisible, nowPlaying.isPlaying) {
@@ -267,8 +297,14 @@ fun WatchOverlay(
                         onDragStart = { rawPlayerDragY = 0f },
                         onDragEnd = {
                             when {
-                                // Swipe UP on video -> Landscape Fullscreen!
-                                !isFullscreen && rawPlayerDragY < -95f -> {
+                                // In center-stage mode: swipe UP returns to portrait top (NEVER fullscreen!)
+                                centerStageMode && !isFullscreen && rawPlayerDragY < -80f -> {
+                                    rawPlayerDragY = 0f
+                                    onDragYChange(0f)
+                                    onCenterStageChange(false)
+                                }
+                                // ONLY in normal top portrait mode: swipe UP enters Landscape Fullscreen!
+                                !isFullscreen && !centerStageMode && rawPlayerDragY < -95f -> {
                                     rawPlayerDragY = 0f
                                     onDragYChange(0f)
                                     onFullscreenChange(true)
@@ -280,9 +316,9 @@ fun WatchOverlay(
                                     onFullscreenChange(false)
                                 }
                                 // Swipe DOWN on video -> Minimize to miniplayer pill
-                                !isFullscreen && rawPlayerDragY > 140f -> {
+                                !isFullscreen && rawPlayerDragY > 120f -> {
+                                    // Keep dragY handed off smoothly to root minimize animation (no snap-back!)
                                     rawPlayerDragY = 0f
-                                    onDragYChange(0f)
                                     onMinimize()
                                 }
                                 else -> {
@@ -296,7 +332,7 @@ fun WatchOverlay(
                             onDragYChange(0f)
                         },
                         onVerticalDrag = { _, dragAmount ->
-                            rawPlayerDragY = (rawPlayerDragY + dragAmount).coerceIn(-220f, 520f)
+                            rawPlayerDragY = (rawPlayerDragY + dragAmount).coerceIn(-220f, 900f)
                             if (!isFullscreen && rawPlayerDragY > 0f) {
                                 onDragYChange(rawPlayerDragY)
                             }
@@ -899,16 +935,39 @@ fun WatchOverlay(
             Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text("Quality & codec", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(10.dp))
-                val opts = detail?.qualities.orEmpty()
+                val opts = nowPlaying.availableQualities.ifEmpty { detail?.qualities.orEmpty() }
+                val prefH = repository.currentPreferredHeight()
+                val prefC = repository.currentPreferredCodec()
+                // Auto option at top
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            playback.resetQualityToAuto(prefH, prefC)
+                            showQualitySheet = false
+                        }
+                        .padding(vertical = 12.dp, horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Auto (${if (prefH > 0) "${prefH}p" else "Best"} · ${prefC.label})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (nowPlaying.activeQualityLabel.startsWith("Auto")) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
                 if (opts.isEmpty()) {
                     Text(
-                        "No alternate formats available for this video.",
+                        "Loading stream formats...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 } else {
                     LazyColumn(modifier = Modifier.height(340.dp)) {
                         items(opts) { opt ->
+                            val selected = opt.isSelected || opt.label == nowPlaying.activeQualityLabel
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -923,7 +982,7 @@ fun WatchOverlay(
                                 Text(
                                     text = opt.label,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = if (opt.label == nowPlaying.activeQualityLabel) MaterialTheme.colorScheme.primary
+                                    color = if (selected) MaterialTheme.colorScheme.primary
                                     else MaterialTheme.colorScheme.onSurface,
                                 )
                             }

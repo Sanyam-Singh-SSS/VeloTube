@@ -43,10 +43,14 @@ data class ChapterData(
 data class StreamQualityOption(
     val label: String,
     val height: Int,
-    val url: String,
+    val url: String = "",
     val audioUrl: String? = null,
-    val mimeType: String,
-    val isDash: Boolean,
+    val mimeType: String = "",
+    val isDash: Boolean = false,
+    val groupIndex: Int = -1,
+    val trackIndex: Int = -1,
+    val fps: Int = 0,
+    val isSelected: Boolean = false,
 )
 
 @Immutable
@@ -144,6 +148,10 @@ data class SignInCodeState(
 data class ChannelInfo(
     val channelId: String,
     val name: String,
+    val avatarUrl: String? = null,
+    val bannerUrl: String? = null,
+    val subscriberCount: String? = null,
+    val description: String? = null,
     val sections: List<FeedSection>,
 )
 
