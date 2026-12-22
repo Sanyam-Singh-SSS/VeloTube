@@ -161,6 +161,17 @@ fun VeloTubeRoot(
         }
     }
 
+    val rootLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(rootLifecycle, playback) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
+                playback.recoverIfNeeded(autoPlay = false)
+            }
+        }
+        rootLifecycle.lifecycle.addObserver(obs)
+        onDispose { rootLifecycle.lifecycle.removeObserver(obs) }
+    }
+
     BackHandler(enabled = watchExpanded || overlay != OverlayRoute.None || selectedTab != VeloTab.HOME) {
         when {
             watchExpanded && isFullscreen -> isFullscreen = false

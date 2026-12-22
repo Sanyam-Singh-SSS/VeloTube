@@ -35,15 +35,15 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
-            PlaybackEngine.safeStopAndClear(player)
             stopSelf()
         }
     }
 
     override fun onDestroy() {
         mediaSession?.run {
-            // Safe OMX.qcom teardown order: stop & clear media items first
-            PlaybackEngine.safeStopAndClear(player)
+            if (player.mediaItemCount == 0) {
+                PlaybackEngine.safeStopAndClear(player)
+            }
             release()
         }
         mediaSession = null

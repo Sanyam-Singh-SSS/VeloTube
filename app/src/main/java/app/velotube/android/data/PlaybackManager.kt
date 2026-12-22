@@ -288,10 +288,23 @@ class PlaybackStateHolder {
         }
 
     private var lastSkippedStartMs: Long = -1L
+    private var lastDetail: VideoDetail? = null
+    private var lastArtworkUrl: String? = null
+    private var lastPrefHeight: Int = 720
+    private var lastPrefCodec: VideoCodec = VideoCodec.H264
+    private var manualQualityLabel: String? = null
 
     private val trackListener = object : Player.Listener {
         override fun onTracksChanged(tracks: Tracks) {
             syncTracksFromPlayer(tracks)
+        }
+
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            player?.currentTracks?.let { syncTracksFromPlayer(it) }
+        }
+
+        override fun onRenderedFirstFrame() {
+            player?.currentTracks?.let { syncTracksFromPlayer(it) }
         }
     }
 
@@ -306,10 +319,21 @@ class PlaybackStateHolder {
         }
     }
 
-    private fun syncTracksFromPlayer(tracks: Tracks) {
-        val options = mutableListOf<StreamQualityOption>()
-        var selectedLabel: String? = null
+    private fun formatLabelFor(fmt: androidx.media3.common.Format): String {
+        val h = fmt.height
+        val fps = if (fmt.frameRate > 0f) fmt.frameRate.toInt() else 0
+        val fpsSuffix = if (fps >= 48) "60" else ""
+        val codecTag = formatCodecTag(fmt.sampleMimeType, fmt.codecs)
+        return if (codecTag.isNotEmpty()) "${h}p$fpsSuffix · $codecTag" else "${h}p$fpsSuffix"
+    }
 
+    private fun syncTracksFromPlayer(tracks: Tracks) {
+        val p = player ?: return
+        val activeFmt = p.videoFormat
+        val activeLabelFromFormat = activeFmt?.takeIf { it.height > 0 }?.let { formatLabelFor(it) }
+        val resolvedActiveLabel = manualQualityLabel ?: activeLabelFromFormat
+
+        val options = mutableListOf<StreamQualityOption>()
         tracks.groups.forEachIndexed { gIdx, group ->
             if (group.type != C.TRACK_TYPE_VIDEO) return@forEachIndexed
             for (tIdx in 0 until group.length) {
@@ -318,11 +342,7 @@ class PlaybackStateHolder {
                 val h = fmt.height
                 if (h <= 0) continue
                 val fps = if (fmt.frameRate > 0f) fmt.frameRate.toInt() else 0
-                val fpsSuffix = if (fps >= 48) "60" else ""
-                val codecTag = formatCodecTag(fmt.sampleMimeType, fmt.codecs)
-                val label = if (codecTag.isNotEmpty()) "${h}p$fpsSuffix · $codecTag" else "${h}p$fpsSuffix"
-                val isSel = group.isTrackSelected(tIdx)
-                if (isSel) selectedLabel = label
+                val label = formatLabelFor(fmt)
                 options.add(
                     StreamQualityOption(
                         label = label,
@@ -332,14 +352,13 @@ class PlaybackStateHolder {
                         groupIndex = gIdx,
                         trackIndex = tIdx,
                         fps = fps,
-                        isSelected = isSel,
+                        isSelected = (resolvedActiveLabel != null && label == resolvedActiveLabel),
                     )
                 )
             }
         }
 
         if (options.isNotEmpty()) {
-            // Keep selected track if duplicates share same label
             val deduped = options
                 .sortedWith(
                     compareByDescending<StreamQualityOption> { it.isSelected }
@@ -354,8 +373,10 @@ class PlaybackStateHolder {
                 )
             _state.value = _state.value.copy(
                 availableQualities = deduped,
-                activeQualityLabel = selectedLabel ?: _state.value.activeQualityLabel,
+                activeQualityLabel = resolvedActiveLabel ?: _state.value.activeQualityLabel,
             )
+        } else if (activeLabelFromFormat != null) {
+            _state.value = _state.value.copy(activeQualityLabel = activeLabelFromFormat)
         }
     }
 
@@ -369,6 +390,11 @@ class PlaybackStateHolder {
         artworkUrl: String? = null,
     ) {
         val p = player ?: return
+        lastDetail = detail
+        lastArtworkUrl = artworkUrl
+        lastPrefHeight = preferredHeight
+        lastPrefCodec = preferredCodec
+        manualQualityLabel = null
         PlaybackEngine.applyPreferredTrackParams(preferredHeight, preferredCodec)
 
         val source = PlaybackEngine.buildMediaSource(
@@ -406,6 +432,33 @@ class PlaybackStateHolder {
     }
 
     /**
+     * Recovers playback cleanly if the OS/surface tore down the player or codec while backgrounded.
+     */
+    fun recoverIfNeeded(autoPlay: Boolean = false) {
+        val p = player ?: return
+        val d = lastDetail ?: return
+        if (_state.value.videoId == null) return
+        if (p.playbackState == Player.STATE_IDLE || p.playerError != null || p.mediaItemCount == 0) {
+            val resumePos = _state.value.positionMs.coerceAtLeast(0L)
+            PlaybackEngine.applyPreferredTrackParams(lastPrefHeight, lastPrefCodec)
+            val source = PlaybackEngine.buildMediaSource(
+                mediaId = d.videoId,
+                title = d.title,
+                artist = d.author,
+                videoUrl = d.defaultStreamUrl,
+                audioUrl = d.defaultAudioUrl,
+                mpdXml = d.mpdXml,
+                hlsUrl = d.hlsUrl,
+                dashUrl = d.dashUrl,
+                artworkUrl = lastArtworkUrl,
+            ) ?: return
+            p.setMediaSource(source, resumePos)
+            p.prepare()
+            p.playWhenReady = autoPlay
+        }
+    }
+
+    /**
      * Updates title/author/metadata/sponsorSegments once async metadata finishes loading,
      * without interrupting active playback!
      */
@@ -432,6 +485,7 @@ class PlaybackStateHolder {
         val p = player ?: return
         val selector = PlaybackEngine.trackSelector
         val cur = _state.value
+        manualQualityLabel = option.label
 
         if (option.groupIndex >= 0 && option.trackIndex >= 0 && selector != null) {
             val group = p.currentTracks.groups.getOrNull(option.groupIndex)
@@ -479,11 +533,17 @@ class PlaybackStateHolder {
 
     /** Resets quality selection back to Auto with preferred max height & codec. */
     fun resetQualityToAuto(maxHeight: Int, codec: VideoCodec) {
+        manualQualityLabel = null
+        lastPrefHeight = maxHeight
+        lastPrefCodec = codec
         PlaybackEngine.applyPreferredTrackParams(maxHeight, codec)
+        val p = player
+        val actualLabel = p?.videoFormat?.takeIf { it.height > 0 }?.let { formatLabelFor(it) }
+            ?: "Auto (${if (maxHeight > 0) "${maxHeight}p" else "Max"})"
         val cur = _state.value
         _state.value = cur.copy(
-            activeQualityLabel = "Auto (${if (maxHeight > 0) "${maxHeight}p" else "Max"})",
-            availableQualities = cur.availableQualities.map { it.copy(isSelected = false) },
+            activeQualityLabel = actualLabel,
+            availableQualities = cur.availableQualities.map { it.copy(isSelected = it.label == actualLabel) },
         )
     }
 
@@ -500,8 +560,18 @@ class PlaybackStateHolder {
 
     fun togglePlayPause() {
         val p = player ?: return
-        if (p.isPlaying) p.pause() else p.play()
-        _state.value = _state.value.copy(isPlaying = p.isPlaying)
+        if (p.playbackState == Player.STATE_IDLE || p.playerError != null || p.mediaItemCount == 0) {
+            recoverIfNeeded(autoPlay = true)
+            _state.value = _state.value.copy(isPlaying = true)
+            return
+        }
+        if (p.isPlaying) {
+            p.pause()
+            _state.value = _state.value.copy(isPlaying = false)
+        } else {
+            p.play()
+            _state.value = _state.value.copy(isPlaying = true)
+        }
     }
 
     fun seekTo(ms: Long) {

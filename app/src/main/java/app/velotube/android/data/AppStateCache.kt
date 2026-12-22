@@ -37,6 +37,7 @@ class AppStateCache {
     var lastShortIndex by mutableIntStateOf(0)
     var lastShortPositionMs by mutableLongStateOf(0L)
     val shortStreamUrls = ConcurrentHashMap<String, String>()
+    val shortStreamDetails = ConcurrentHashMap<String, VideoDetail>()
 
     // Channel logo cache (populated from Subscriptions, VideoDetail, and Channel loads)
     val channelAvatars = ConcurrentHashMap<String, String>()

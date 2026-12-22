@@ -375,7 +375,7 @@ fun WatchOverlay(
                     )
                 },
         ) {
-            if (nowPlaying.isBuffering || isLoading) {
+            if ((nowPlaying.isBuffering || isLoading) && !controlsVisible) {
                 ExpressiveLoader(modifier = Modifier.align(Alignment.Center))
             }
 
@@ -476,7 +476,7 @@ fun WatchOverlay(
                         }
                     }
 
-                    // Center controls shifted slightly higher so they NEVER overlap the bottom seekbar
+                    // Center controls shifted slightly higher; Play/Pause turns into spinner when loading/buffering
                     Row(
                         modifier = Modifier.align(Alignment.Center).padding(bottom = 22.dp),
                         horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -494,12 +494,20 @@ fun WatchOverlay(
                             modifier = Modifier.size(54.dp).clickable { playback.togglePlayPause() },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (nowPlaying.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = "Play/Pause",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(30.dp),
-                                )
+                                if (nowPlaying.isBuffering || isLoading) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(26.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (nowPlaying.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play/Pause",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(30.dp),
+                                    )
+                                }
                             }
                         }
                         IconButton(
@@ -1053,7 +1061,7 @@ fun WatchOverlay(
                 } else {
                     LazyColumn(modifier = Modifier.height(340.dp)) {
                         items(opts) { opt ->
-                            val selected = opt.isSelected || opt.label == nowPlaying.activeQualityLabel
+                            val selected = opt.label == nowPlaying.activeQualityLabel
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

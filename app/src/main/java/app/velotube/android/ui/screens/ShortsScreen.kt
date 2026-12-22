@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -31,9 +33,12 @@ import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.ThumbUp
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,18 +69,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.MediaItem
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.velotube.android.data.AppStateCache
 import app.velotube.android.data.ChannelAvatarCache
 import app.velotube.android.data.PlaybackEngine
+import app.velotube.android.data.StreamQualityOption
 import app.velotube.android.data.VideoCard
+import app.velotube.android.data.VideoCodec
+import app.velotube.android.data.VideoDetail
 import app.velotube.android.data.YouTubeRepository
 import app.velotube.android.ui.components.CommentsSheetContent
 import app.velotube.android.ui.components.ExpressiveLoader
@@ -88,17 +101,13 @@ import kotlinx.coroutines.withContext
 /**
  * Single persistent ExoPlayer + single persistent PlayerView OUTSIDE VerticalPager (OMX.qcom safe).
  *
- * v1.0.7 fixes:
- *  - ZERO flash of previous Short (PlayerView is hidden immediately until first frame of NEW mediaId).
- *  - Infinite Shorts pagination (never stops scrolling, retries automatically).
- *  - Stops Shorts cleanly when app moves to background (ON_STOP).
- *  - Hold anywhere for 2x playback with subtle top "2x" badge.
- *  - Right rail: Like (with live count) -> Comments (with count) -> Share (no Play/Pause button).
- *  - Minimal straight-line scrubbable progress bar flush at the bottom.
- *  - Comments drawer attached flush to the bottom edge (no gap/strip underneath).
- *  - oEmbed fallback for channel logos in Shorts.
+ * v1.0.8 fixes:
+ *  - Real DASH MPD + DefaultTrackSelector on Shorts (plays in 720p H.264 by default, NOT 360p!).
+ *  - Quality selector button in right rail directly above Share.
+ *  - Safe ON_STOP teardown + ON_START re-prepare so reopening app never shows a black screen.
  */
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShortsScreen(
     repository: YouTubeRepository,
@@ -115,12 +124,39 @@ fun ShortsScreen(
     var isLoading by remember { mutableStateOf(!cache.shortsLoaded && shorts.isEmpty()) }
     var isLoadingMore by remember { mutableStateOf(false) }
 
+    val prefHeight = repository.currentPreferredHeight()
+    val prefCodec = repository.currentPreferredCodec()
+
+    val shortsTrackSelector = remember {
+        val maxDim = when {
+            prefHeight <= 0 -> Int.MAX_VALUE
+            prefHeight <= 360 -> 640
+            prefHeight <= 480 -> 854
+            prefHeight <= 720 -> 1280
+            prefHeight <= 1080 -> 1920
+            else -> 2560
+        }
+        DefaultTrackSelector(context.applicationContext).apply {
+            val builder = buildUponParameters()
+                .setMaxVideoSize(maxDim, maxDim)
+                .setForceHighestSupportedBitrate(false)
+            when (prefCodec) {
+                VideoCodec.H264 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)
+                VideoCodec.VP9 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_VP9)
+                VideoCodec.AV1 -> builder.setPreferredVideoMimeTypes(MimeTypes.VIDEO_AV1)
+                VideoCodec.AUTO -> builder.setPreferredVideoMimeTypes()
+            }
+            setParameters(builder.build())
+        }
+    }
+
     val shortsPlayer = remember {
         val lc = DefaultLoadControl.Builder()
             .setBufferDurationsMs(4_000, 14_000, 500, 1_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         ExoPlayer.Builder(context)
+            .setTrackSelector(shortsTrackSelector)
             .setLoadControl(lc)
             .build()
             .apply {
@@ -136,21 +172,96 @@ fun ShortsScreen(
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var currentDurMs by remember { mutableLongStateOf(1L) }
 
+    var showQualitySheet by remember { mutableStateOf(false) }
+    var shortQualities by remember { mutableStateOf<List<StreamQualityOption>>(emptyList()) }
+    var activeShortQuality by remember { mutableStateOf("${if (prefHeight > 0) prefHeight else 720}p") }
+    var manualShortQuality by remember { mutableStateOf<String?>(null) }
+
     // Per-short metadata: like count, commentsKey, liked state
     val likeCounts = remember { mutableStateMapOf<String, String>() }
     val commentKeys = remember { mutableStateMapOf<String, String>() }
     val likedIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Pause/stop Shorts cleanly when app goes to background (no black frozen frame on resume!)
+    fun syncShortTracks(tracks: Tracks) {
+        val activeFmt = shortsPlayer.videoFormat
+        fun fmtLabel(fmt: androidx.media3.common.Format): String {
+            val h = fmt.height
+            val m = fmt.sampleMimeType.orEmpty().lowercase()
+            val c = fmt.codecs.orEmpty().lowercase()
+            val codecTag = when {
+                m.contains("avc") || c.startsWith("avc") -> "H.264"
+                m.contains("vp9") || c.startsWith("vp09") || c.startsWith("vp9") -> "VP9"
+                m.contains("av01") || c.startsWith("av01") -> "AV1"
+                else -> ""
+            }
+            return if (codecTag.isNotEmpty()) "${h}p · $codecTag" else "${h}p"
+        }
+
+        val activeLabel = manualShortQuality
+            ?: activeFmt?.takeIf { it.height > 0 }?.let { fmtLabel(it) }
+
+        val opts = mutableListOf<StreamQualityOption>()
+        tracks.groups.forEachIndexed { gIdx, group ->
+            if (group.type != C.TRACK_TYPE_VIDEO) return@forEachIndexed
+            for (tIdx in 0 until group.length) {
+                if (!group.isTrackSupported(tIdx)) continue
+                val fmt = group.getTrackFormat(tIdx)
+                if (fmt.height <= 0) continue
+                val label = fmtLabel(fmt)
+                opts.add(
+                    StreamQualityOption(
+                        label = label,
+                        height = fmt.height,
+                        mimeType = fmt.sampleMimeType.orEmpty(),
+                        isDash = true,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        isSelected = (activeLabel != null && label == activeLabel),
+                    )
+                )
+            }
+        }
+        if (opts.isNotEmpty()) {
+            shortQualities = opts
+                .sortedWith(compareByDescending<StreamQualityOption> { it.isSelected }.thenByDescending { it.height })
+                .distinctBy { it.label }
+                .sortedByDescending { it.height }
+        }
+        if (activeLabel != null) {
+            activeShortQuality = activeLabel
+        }
+    }
+
+    fun prepareShortFromDetail(item: VideoCard, d: VideoDetail, resumePos: Long) {
+        val source = PlaybackEngine.buildMediaSource(
+            mediaId = item.id,
+            title = item.title,
+            artist = item.channelName,
+            videoUrl = d.defaultStreamUrl,
+            audioUrl = d.defaultAudioUrl,
+            mpdXml = d.mpdXml,
+            hlsUrl = d.hlsUrl,
+            dashUrl = d.dashUrl,
+            artworkUrl = item.thumbnailUrl,
+        ) ?: return
+        shortsPlayer.setMediaSource(source, resumePos)
+        shortsPlayer.prepare()
+        shortsPlayer.playWhenReady = true
+    }
+
+    // Stop Shorts cleanly on ON_STOP & re-prepare cleanly on ON_START (zero black screen on reopen!)
     DisposableEffect(lifecycleOwner, shortsPlayer) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
-                shortsPlayer.playWhenReady = false
-                shortsPlayer.pause()
+                isVideoReady = false
+                PlaybackEngine.safeStopAndClear(shortsPlayer)
             } else if (event == Lifecycle.Event.ON_START) {
-                if (boundMediaId != null) {
-                    shortsPlayer.playWhenReady = true
+                val id = boundMediaId
+                val item = shorts.getOrNull(boundPage)
+                val cachedDetail = id?.let { cache.shortStreamDetails[it] }
+                if (id != null && item != null && cachedDetail != null && shortsPlayer.mediaItemCount == 0) {
+                    prepareShortFromDetail(item, cachedDetail, cache.lastShortPositionMs)
                 }
             }
         }
@@ -161,10 +272,16 @@ fun ShortsScreen(
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
-                // Only reveal surface when the frame actually belongs to the currently bound Short!
-                if (shortsPlayer.currentMediaItem?.mediaId == boundMediaId && boundMediaId != null) {
-                    isVideoReady = true
-                }
+                isVideoReady = true
+                syncShortTracks(shortsPlayer.currentTracks)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                syncShortTracks(tracks)
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                syncShortTracks(shortsPlayer.currentTracks)
             }
         }
         shortsPlayer.addListener(listener)
@@ -239,15 +356,15 @@ fun ShortsScreen(
     var showShortComments by remember { mutableStateOf(false) }
     var commentsVideoId by remember { mutableStateOf<String?>(null) }
 
-    // Pre-resolve stream URLs for the next 4 Shorts (no extra hardware decoder instances!)
-    fun preloadUpcomingUrls(currentIndex: Int) {
-        for (offset in 1..4) {
+    // Pre-resolve DASH stream details for the next 3 Shorts (no extra hardware decoder instances!)
+    fun preloadUpcomingDetails(currentIndex: Int) {
+        for (offset in 1..3) {
             val next = shorts.getOrNull(currentIndex + offset) ?: continue
-            if (!cache.shortStreamUrls.containsKey(next.id)) {
+            if (!cache.shortStreamDetails.containsKey(next.id)) {
                 scope.launch {
-                    val resolved = repository.getQuickStreamUrl(next.id)
+                    val resolved = repository.loadVideoStreamFast(next.id)
                     if (resolved != null) {
-                        cache.shortStreamUrls[next.id] = resolved
+                        cache.shortStreamDetails[next.id] = resolved
                     }
                 }
             }
@@ -268,7 +385,6 @@ fun ShortsScreen(
                         if (unique.isNotEmpty()) {
                             cache.shortsList = cache.shortsList + unique
                         } else {
-                            // Append even if recycled so endless scrolling never hits a wall
                             cache.shortsList = cache.shortsList + more
                         }
                         if (nextGroup != null) cache.lastShortsGroup = nextGroup
@@ -296,19 +412,15 @@ fun ShortsScreen(
         boundMediaId = current.id
         boundPage = page
         isSpeed2x = false
+        manualShortQuality = null
         shortsPlayer.playbackParameters = PlaybackParameters(1f)
 
-        val url = cache.shortStreamUrls[current.id] ?: repository.getQuickStreamUrl(current.id)?.also {
-            cache.shortStreamUrls[current.id] = it
-        }
-        if (url != null && boundMediaId == current.id) {
-            val item = MediaItem.Builder()
-                .setMediaId(current.id)
-                .setUri(url)
-                .build()
-            shortsPlayer.setMediaItem(item, resumePos)
-            shortsPlayer.prepare()
-            shortsPlayer.playWhenReady = true
+        val detail = cache.shortStreamDetails[current.id]
+            ?: repository.loadVideoStreamFast(current.id)?.also {
+                cache.shortStreamDetails[current.id] = it
+            }
+        if (detail != null && boundMediaId == current.id) {
+            prepareShortFromDetail(current, detail, resumePos)
         }
 
         // Fetch like count + commentsKey asynchronously
@@ -320,13 +432,12 @@ fun ShortsScreen(
             }
         }
 
-        preloadUpcomingUrls(page)
+        preloadUpcomingDetails(page)
         loadMoreIfNeeded(page)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // 1. SINGLE PERSISTENT PlayerView outside VerticalPager (never detached/recreated on swipe!)
-        // Moves 1:1 continuously with the bound Short's UI via graphicsLayer translationY.
         val continuousOffset = if (boundPage >= 0) {
             (boundPage - pagerState.currentPage) - pagerState.currentPageOffsetFraction
         } else 0f
@@ -376,7 +487,13 @@ fun ShortsScreen(
                         detectTapGestures(
                             onTap = {
                                 if (isCurrent) {
-                                    shortsPlayer.playWhenReady = !shortsPlayer.playWhenReady
+                                    if (shortsPlayer.playbackState == Player.STATE_IDLE || shortsPlayer.mediaItemCount == 0) {
+                                        cache.shortStreamDetails[item.id]?.let { d ->
+                                            prepareShortFromDetail(item, d, cache.lastShortPositionMs)
+                                        }
+                                    } else {
+                                        shortsPlayer.playWhenReady = !shortsPlayer.playWhenReady
+                                    }
                                 }
                             },
                             onLongPress = {
@@ -493,9 +610,9 @@ fun ShortsScreen(
 
                     Spacer(Modifier.width(12.dp))
 
-                    // Right rail: Like (with count) -> Comments -> Share (NO Play/Pause button!)
+                    // Right rail: Like -> Comments -> Quality -> Share
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         ShortActionPill(
@@ -524,6 +641,11 @@ fun ShortsScreen(
                                 commentsVideoId = item.id
                                 showShortComments = true
                             },
+                        )
+                        ShortActionPill(
+                            icon = Icons.Rounded.Tune,
+                            label = activeShortQuality.substringBefore(" · "),
+                            onClick = { showQualitySheet = true },
                         )
                         ShortActionPill(
                             icon = Icons.Rounded.Share,
@@ -662,6 +784,98 @@ fun ShortsScreen(
                         modifier = Modifier.fillMaxWidth().weight(1f),
                     )
                 }
+            }
+        }
+    }
+
+    if (showQualitySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showQualitySheet = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                Text("Shorts quality", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            manualShortQuality = null
+                            val maxDim = when {
+                                prefHeight <= 0 -> Int.MAX_VALUE
+                                prefHeight <= 360 -> 640
+                                prefHeight <= 480 -> 854
+                                prefHeight <= 720 -> 1280
+                                prefHeight <= 1080 -> 1920
+                                else -> 2560
+                            }
+                            val b = shortsTrackSelector.buildUponParameters()
+                                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                                .setMaxVideoSize(maxDim, maxDim)
+                            when (prefCodec) {
+                                VideoCodec.H264 -> b.setPreferredVideoMimeTypes(MimeTypes.VIDEO_H264)
+                                VideoCodec.VP9 -> b.setPreferredVideoMimeTypes(MimeTypes.VIDEO_VP9)
+                                VideoCodec.AV1 -> b.setPreferredVideoMimeTypes(MimeTypes.VIDEO_AV1)
+                                VideoCodec.AUTO -> b.setPreferredVideoMimeTypes()
+                            }
+                            shortsTrackSelector.setParameters(b.build())
+                            showQualitySheet = false
+                        }
+                        .padding(vertical = 12.dp, horizontal = 12.dp),
+                ) {
+                    Text(
+                        text = "Auto (${if (prefHeight > 0) "${prefHeight}p" else "Best"} · ${prefCodec.label})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (manualShortQuality == null) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                if (shortQualities.isEmpty()) {
+                    Text(
+                        text = "Loading quality options...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.height(300.dp)) {
+                        items(shortQualities) { opt ->
+                            val selected = opt.label == activeShortQuality
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        val group = shortsPlayer.currentTracks.groups.getOrNull(opt.groupIndex)
+                                        if (group != null && group.type == C.TRACK_TYPE_VIDEO && opt.trackIndex < group.length) {
+                                            manualShortQuality = opt.label
+                                            activeShortQuality = opt.label
+                                            val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(opt.trackIndex))
+                                            shortsTrackSelector.setParameters(
+                                                shortsTrackSelector.buildUponParameters()
+                                                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                                                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+                                                    .addOverride(override)
+                                                    .build()
+                                            )
+                                        }
+                                        showQualitySheet = false
+                                    }
+                                    .padding(vertical = 12.dp, horizontal = 12.dp),
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
             }
         }
     }
