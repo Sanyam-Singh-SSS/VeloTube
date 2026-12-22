@@ -169,6 +169,7 @@ fun ExpressiveVideoCard(
     video: VideoCard,
     onClick: () -> Unit,
     onChannelClick: (() -> Unit)? = null,
+    channelAvatarUrl: String? = video.channelAvatarUrl,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -260,7 +261,7 @@ fun ExpressiveVideoCard(
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            // Expressive monogram avatar
+            // Expressive channel logo avatar (falls back to monogram when unavailable)
             val initial = video.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V"
             Box(
                 modifier = Modifier
@@ -270,11 +271,23 @@ fun ExpressiveVideoCard(
                     .clickable(enabled = onChannelClick != null) { onChannelClick?.invoke() },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = initial,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
+                if (!channelAvatarUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(channelAvatarUrl)
+                            .size(120, 120)
+                            .build(),
+                        contentDescription = video.channelName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        text = initial,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
             }
 
             Spacer(Modifier.width(12.dp))

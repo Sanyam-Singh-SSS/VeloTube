@@ -1,8 +1,6 @@
 package app.velotube.android.ui.screens
 
 import android.content.Intent
-import android.view.ViewGroup
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -89,10 +87,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
+import app.velotube.android.data.AppStateCache
 import app.velotube.android.data.CommentData
 import app.velotube.android.data.NowPlayingState
 import app.velotube.android.data.PlaybackStateHolder
@@ -107,16 +102,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-@OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Watch UI overlay — does NOT own a PlayerView!
+ * The SINGLE persistent PlayerView lives at the root of VeloTubeRoot so minimizing,
+ * switching center-stage, rotating, or picking a new video NEVER detaches the Surface
+ * or triggers MediaCodec.setOutputSurface() on OMX.qcom.
+ *
+ * Gestures:
+ *  - Swipe down ON the video area -> smoothly minimizes to miniplayer pill
+ *  - Swipe down BELOW the video (on the lower UI area) -> enters Portrait Center-Stage Mode
+ *  - Swipe up (or tap Details) in Center-Stage Mode -> restores comments & Up Next
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WatchScreen(
+fun WatchOverlay(
     videoId: String,
     fallbackCard: VideoCard?,
     repository: YouTubeRepository,
+    cache: AppStateCache,
     playback: PlaybackStateHolder,
     nowPlaying: NowPlayingState,
-    isInPipMode: Boolean,
+    centerStageMode: Boolean,
+    onCenterStageChange: (Boolean) -> Unit,
     onMinimize: () -> Unit,
     onEnterPip: () -> Unit,
     onVideoClick: (VideoCard) -> Unit,
@@ -135,25 +142,22 @@ fun WatchScreen(
     var isLiked by remember(videoId) { mutableStateOf(false) }
     var isSubscribed by remember(videoId) { mutableStateOf(false) }
 
-    // Portrait center-stage mode (slide down hides comments & Up Next, plays centered like YouTube/MeeTube)
-    var centerStageMode by remember(videoId) { mutableStateOf(false) }
-
-    // Live vertical drag offset for smooth springy minimize/center-stage gestures
-    var rawDragY by remember { mutableFloatStateOf(0f) }
+    // Live drag offset on the VIDEO area -> minimizes to miniplayer pill
+    var rawMinimizeDragY by remember { mutableFloatStateOf(0f) }
     val dragOffsetY by animateFloatAsState(
-        targetValue = rawDragY,
+        targetValue = rawMinimizeDragY,
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
-        label = "watch_drag_y",
+        label = "watch_min_drag",
     )
     val sheetScale by animateFloatAsState(
         targetValue = (1f - (dragOffsetY / 2400f)).coerceIn(0.88f, 1f),
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "watch_scale",
+        label = "watch_min_scale",
     )
     val sheetCorner by animateDpAsState(
         targetValue = if (dragOffsetY > 12f) 28.dp else 0.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "watch_corner",
+        label = "watch_min_corner",
     )
 
     LaunchedEffect(videoId) {
@@ -165,11 +169,20 @@ fun WatchScreen(
                 detail = d
                 isLiked = d.likeStatus == 1
                 isSubscribed = d.isSubscribed
+                // Cache channel avatar so Home feed displays real channel logos!
+                if (!d.channelId.isNullOrBlank() && !d.authorAvatarUrl.isNullOrBlank()) {
+                    cache.channelAvatars[d.channelId] = d.authorAvatarUrl
+                }
                 val url = d.defaultStreamUrl
                 if (url != null) {
-                    val label = d.qualities.firstOrNull { it.url == url }?.label ?: "720p"
-                    playback.bindVideo(d, url, label)
-                    playback.setThumbnail(fallbackCard?.thumbnailUrl)
+                    val label = d.qualities.firstOrNull { it.url == url }?.label ?: "720p · H.264"
+                    playback.bindVideo(
+                        detail = d,
+                        streamUrl = url,
+                        audioUrl = d.defaultAudioUrl,
+                        qualityLabel = label,
+                        artworkUrl = fallbackCard?.thumbnailUrl,
+                    )
                 } else {
                     errorMsg = "No playable stream returned for this video."
                 }
@@ -194,28 +207,7 @@ fun WatchScreen(
         }
     }
 
-    if (isInPipMode) {
-        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        player = playback.player
-                    }
-                },
-                update = { it.player = playback.player },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        return
-    }
-
-    val containerBg = if (centerStageMode) Color.Black else MaterialTheme.colorScheme.background
+    val containerBg = if (centerStageMode) Color.Transparent else MaterialTheme.colorScheme.background
 
     Column(
         modifier = Modifier
@@ -223,48 +215,32 @@ fun WatchScreen(
             .offset { IntOffset(0, dragOffsetY.roundToInt()) }
             .scale(sheetScale)
             .clip(RoundedCornerShape(sheetCorner))
-            .background(containerBg)
+            .background(Color.Transparent)
             .statusBarsPadding(),
     ) {
-        // Player Box (16:9 normally; fills & centers screen when in Portrait Center Stage Mode)
-        val playerModifier = if (centerStageMode) {
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
+        // Transparent touch/controls window sitting DIRECTLY over the persistent root PlayerView!
+        // Swiping down HERE minimizes to the miniplayer pill.
+        val playerTouchModifier = if (centerStageMode) {
+            Modifier.fillMaxWidth().weight(1f)
         } else {
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f)
         }
 
         Box(
-            modifier = playerModifier
-                .background(Color.Black)
+            modifier = playerTouchModifier
                 .pointerInput(centerStageMode) {
                     detectVerticalDragGestures(
                         onDragEnd = {
-                            when {
-                                // Big downward drag -> smoothly minimize to pill
-                                rawDragY > 260f -> {
-                                    rawDragY = 0f
-                                    onMinimize()
-                                }
-                                // Medium downward drag in normal mode -> enter portrait center-stage mode
-                                !centerStageMode && rawDragY > 95f -> {
-                                    rawDragY = 0f
-                                    centerStageMode = true
-                                }
-                                // Upward drag in center-stage mode -> restore comments & Up Next
-                                centerStageMode && rawDragY < -80f -> {
-                                    rawDragY = 0f
-                                    centerStageMode = false
-                                }
-                                else -> rawDragY = 0f
+                            if (rawMinimizeDragY > 150f) {
+                                rawMinimizeDragY = 0f
+                                onMinimize()
+                            } else {
+                                rawMinimizeDragY = 0f
                             }
                         },
-                        onDragCancel = { rawDragY = 0f },
+                        onDragCancel = { rawMinimizeDragY = 0f },
                         onVerticalDrag = { _, dragAmount ->
-                            rawDragY = (rawDragY + dragAmount).coerceIn(-120f, 520f)
+                            rawMinimizeDragY = (rawMinimizeDragY + dragAmount).coerceIn(0f, 520f)
                         },
                     )
                 }
@@ -273,41 +249,17 @@ fun WatchScreen(
                     indication = null,
                 ) { controlsVisible = !controlsVisible },
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        player = playback.player
-                    }
-                },
-                update = { it.player = playback.player },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .align(Alignment.Center),
-            )
-
             if (nowPlaying.isBuffering || isLoading) {
                 ExpressiveLoader(modifier = Modifier.align(Alignment.Center))
             }
 
-            // SponsorBlock skip toast pill
             androidx.compose.animation.AnimatedVisibility(
                 visible = nowPlaying.lastSkippedLabel != null,
                 enter = fadeIn(),
                 exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp),
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = Color(0xFF00C853),
-                ) {
+                Surface(shape = RoundedCornerShape(20.dp), color = Color(0xFF00C853)) {
                     Text(
                         text = nowPlaying.lastSkippedLabel.orEmpty(),
                         color = Color.Black,
@@ -317,22 +269,15 @@ fun WatchScreen(
                 }
             }
 
-            // Expressive Controls Overlay
             androidx.compose.animation.AnimatedVisibility(
                 visible = controlsVisible,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x66000000)),
-                ) {
+                Box(modifier = Modifier.fillMaxSize().background(Color(0x66000000))) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(onClick = onMinimize) {
@@ -352,11 +297,11 @@ fun WatchScreen(
                             )
                         }
                         Spacer(Modifier.width(4.dp))
-                        IconButton(onClick = { centerStageMode = !centerStageMode }) {
+                        IconButton(onClick = { onCenterStageChange(!centerStageMode) }) {
                             Icon(
                                 imageVector = if (centerStageMode) Icons.Rounded.CloseFullscreen
                                 else Icons.Rounded.OpenInFull,
-                                contentDescription = if (centerStageMode) "Show comments & queue" else "Center video",
+                                contentDescription = "Toggle center mode",
                                 tint = Color.White,
                             )
                         }
@@ -365,7 +310,6 @@ fun WatchScreen(
                         }
                     }
 
-                    // Center transport
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -373,19 +317,14 @@ fun WatchScreen(
                     ) {
                         IconButton(
                             onClick = { playback.seekBy(-10_000L) },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x55000000)),
+                            modifier = Modifier.size(48.dp).clip(CircleShape).background(Color(0x55000000)),
                         ) {
                             Icon(Icons.Rounded.Replay10, "Back 10s", tint = Color.White)
                         }
                         Surface(
                             shape = RoundedCornerShape(24.dp),
                             color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .size(60.dp)
-                                .clickable { playback.togglePlayPause() },
+                            modifier = Modifier.size(60.dp).clickable { playback.togglePlayPause() },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -398,16 +337,12 @@ fun WatchScreen(
                         }
                         IconButton(
                             onClick = { playback.seekBy(10_000L) },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x55000000)),
+                            modifier = Modifier.size(48.dp).clip(CircleShape).background(Color(0x55000000)),
                         ) {
                             Icon(Icons.Rounded.Forward10, "Forward 10s", tint = Color.White)
                         }
                     }
 
-                    // Bottom seekbar + SponsorBlock markers
                     val duration = nowPlaying.durationMs.coerceAtLeast(1L)
                     Column(
                         modifier = Modifier
@@ -447,9 +382,7 @@ fun WatchScreen(
                             }
                         }
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
@@ -468,15 +401,34 @@ fun WatchScreen(
             }
         }
 
-        // Smooth transition between Center Stage compact bar and Full Comments/Up-Next sheet
+        // Lower UI area: SWIPE DOWN HERE enters Portrait Center-Stage Mode (video centered, no comments/Up Next!)
+        var lowerSwipeAccum by remember { mutableFloatStateOf(0f) }
+
         AnimatedContent(
             targetState = centerStageMode,
             transitionSpec = { fadeIn() togetherWith fadeOut() },
-            modifier = if (centerStageMode) Modifier.fillMaxWidth() else Modifier.weight(1f),
+            modifier = (if (centerStageMode) Modifier.fillMaxWidth() else Modifier.weight(1f))
+                .background(containerBg)
+                .pointerInput(centerStageMode) {
+                    detectVerticalDragGestures(
+                        onDragStart = { lowerSwipeAccum = 0f },
+                        onDragEnd = {
+                            if (!centerStageMode && lowerSwipeAccum > 90f) {
+                                onCenterStageChange(true)
+                            } else if (centerStageMode && lowerSwipeAccum < -70f) {
+                                onCenterStageChange(false)
+                            }
+                            lowerSwipeAccum = 0f
+                        },
+                        onDragCancel = { lowerSwipeAccum = 0f },
+                        onVerticalDrag = { _, dragAmount ->
+                            lowerSwipeAccum += dragAmount
+                        },
+                    )
+                },
             label = "watch_lower_content",
         ) { centered ->
             if (centered) {
-                // Minimal YouTube/MeeTube-style bottom bar with zero comments/Up Next clutter
                 val d = detail
                 Row(
                     modifier = Modifier
@@ -502,14 +454,11 @@ fun WatchScreen(
                     }
                     Spacer(Modifier.width(8.dp))
                     FilledTonalButton(
-                        onClick = { centerStageMode = false },
+                        onClick = { onCenterStageChange(false) },
                         shape = RoundedCornerShape(16.dp),
-                    ) {
-                        Text("Details")
-                    }
+                    ) { Text("Details") }
                 }
             } else {
-                // Normal Details, Chapters, Comments & Up Next
                 when {
                     isLoading && detail == null -> {
                         ExpressiveLoader(
@@ -520,9 +469,7 @@ fun WatchScreen(
 
                     errorMsg != null && detail == null -> {
                         Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -540,8 +487,23 @@ fun WatchScreen(
                             contentPadding = PaddingValues(bottom = 28.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            // Subtle pill drag handle hinting swipe-down for Center-Stage Mode
                             item {
-                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(width = 36.dp, height = 4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(MaterialTheme.colorScheme.outlineVariant)
+                                    )
+                                }
+                            }
+
+                            item {
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                                     Text(
                                         text = d.title,
                                         style = MaterialTheme.typography.titleLarge,
@@ -564,9 +526,7 @@ fun WatchScreen(
 
                             item {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Box(
@@ -574,9 +534,7 @@ fun WatchScreen(
                                             .size(42.dp)
                                             .clip(CircleShape)
                                             .background(MaterialTheme.colorScheme.secondaryContainer)
-                                            .clickable {
-                                                d.channelId?.let { onChannelClick(it, d.author) }
-                                            },
+                                            .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         if (!d.authorAvatarUrl.isNullOrBlank()) {
@@ -618,9 +576,7 @@ fun WatchScreen(
                                         FilledTonalButton(
                                             onClick = {
                                                 isSubscribed = false
-                                                d.channelId?.let { cid ->
-                                                    scope.launch { repository.setSubscribe(cid, false) }
-                                                }
+                                                d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, false) } }
                                             },
                                             shape = RoundedCornerShape(18.dp),
                                         ) { Text("Subscribed") }
@@ -628,9 +584,7 @@ fun WatchScreen(
                                         Button(
                                             onClick = {
                                                 isSubscribed = true
-                                                d.channelId?.let { cid ->
-                                                    scope.launch { repository.setSubscribe(cid, true) }
-                                                }
+                                                d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, true) } }
                                             },
                                             shape = RoundedCornerShape(18.dp),
                                         ) { Text("Subscribe") }
@@ -674,16 +628,16 @@ fun WatchScreen(
                                     }
                                     item {
                                         ActionPill(
-                                            icon = Icons.Rounded.Speed,
-                                            label = "${nowPlaying.speed}x",
-                                            onClick = { showSpeedSheet = true },
+                                            icon = Icons.Rounded.Tune,
+                                            label = nowPlaying.activeQualityLabel,
+                                            onClick = { showQualitySheet = true },
                                         )
                                     }
                                     item {
                                         ActionPill(
-                                            icon = Icons.Rounded.Tune,
-                                            label = nowPlaying.activeQualityLabel,
-                                            onClick = { showQualitySheet = true },
+                                            icon = Icons.Rounded.Speed,
+                                            label = "${nowPlaying.speed}x",
+                                            onClick = { showSpeedSheet = true },
                                         )
                                     }
                                     item {
@@ -744,9 +698,7 @@ fun WatchScreen(
                                     Surface(
                                         shape = RoundedCornerShape(20.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     ) {
                                         Text(
                                             text = d.description,
@@ -779,16 +731,9 @@ fun WatchScreen(
                                                 modifier = Modifier.size(20.dp),
                                             )
                                             Spacer(Modifier.width(10.dp))
-                                            Text(
-                                                text = "Comments & replies",
-                                                style = MaterialTheme.typography.titleMedium,
-                                            )
+                                            Text("Comments & replies", style = MaterialTheme.typography.titleMedium)
                                             Spacer(Modifier.weight(1f))
-                                            Text(
-                                                text = "Open",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.primary,
-                                            )
+                                            Text("Open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                         }
                                     }
                                 }
@@ -814,17 +759,13 @@ fun WatchScreen(
     }
 
     if (showCommentsSheet) {
-        val cKey = detail?.commentsKey
         ModalBottomSheet(
             onDismissRequest = { showCommentsSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         ) {
-            CommentsSheetContent(
-                commentsKey = cKey,
-                repository = repository,
-            )
+            CommentsSheetContent(commentsKey = detail?.commentsKey, repository = repository)
         }
     }
 
@@ -835,26 +776,37 @@ fun WatchScreen(
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         ) {
             Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
-                Text("Stream quality", style = MaterialTheme.typography.titleLarge)
+                Text("Quality & codec", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(10.dp))
-                detail?.qualities.orEmpty().forEach { opt ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                playback.switchQuality(opt)
-                                showQualitySheet = false
+                val opts = detail?.qualities.orEmpty()
+                if (opts.isEmpty()) {
+                    Text(
+                        "No alternate formats available for this video.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.height(340.dp)) {
+                        items(opts) { opt ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        playback.switchQuality(opt)
+                                        showQualitySheet = false
+                                    }
+                                    .padding(vertical = 12.dp, horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (opt.label == nowPlaying.activeQualityLabel) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface,
+                                )
                             }
-                            .padding(vertical = 12.dp, horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = opt.label,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (opt.label == nowPlaying.activeQualityLabel) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface,
-                        )
+                        }
                     }
                 }
                 Spacer(Modifier.height(16.dp))
@@ -954,17 +906,8 @@ private fun CommentsSheetContent(
         isLoading = false
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(520.dp)
-            .padding(horizontal = 16.dp),
-    ) {
-        Text(
-            text = "Comments",
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(bottom = 10.dp),
-        )
+    Column(modifier = Modifier.fillMaxWidth().height(520.dp).padding(horizontal = 16.dp)) {
+        Text("Comments", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 10.dp))
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (isLoading) {
             ExpressiveLoader(modifier = Modifier.fillMaxSize(), message = "Loading comments...")
@@ -1002,11 +945,7 @@ private fun CommentsSheetContent(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = c.message,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
+                                Text(text = c.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
                                 if (!c.nestedCommentsKey.isNullOrBlank()) {
                                     TextButton(
                                         onClick = {
@@ -1028,9 +967,7 @@ private fun CommentsSheetContent(
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainer,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 6.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                                     ) {
                                         Column(modifier = Modifier.padding(10.dp)) {
                                             Text(
@@ -1038,10 +975,7 @@ private fun CommentsSheetContent(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
-                                            Text(
-                                                text = r.message,
-                                                style = MaterialTheme.typography.bodySmall,
-                                            )
+                                            Text(text = r.message, style = MaterialTheme.typography.bodySmall)
                                         }
                                     }
                                 }
@@ -1061,9 +995,7 @@ private fun CommentsSheetContent(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Load more comments")
-                        }
+                        ) { Text("Load more comments") }
                     }
                 }
             }

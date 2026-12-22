@@ -241,6 +241,8 @@ fun HomeScreen(
                                 is VideoCard -> {
                                     ExpressiveVideoCard(
                                         video = entry,
+                                        channelAvatarUrl = entry.channelAvatarUrl
+                                            ?: entry.channelId?.let { cache.channelAvatars[it] },
                                         onClick = { onVideoClick(entry) },
                                         onChannelClick = entry.channelId?.let { cid ->
                                             { onChannelClick(cid, entry.channelName) }

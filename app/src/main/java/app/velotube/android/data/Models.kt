@@ -11,6 +11,7 @@ data class VideoCard(
     val title: String,
     val channelName: String,
     val channelId: String?,
+    val channelAvatarUrl: String? = null,
     val subtitle: String,
     val thumbnailUrl: String?,
     val durationMs: Long,
@@ -43,6 +44,7 @@ data class StreamQualityOption(
     val label: String,
     val height: Int,
     val url: String,
+    val audioUrl: String? = null,
     val mimeType: String,
     val isDash: Boolean,
 )
@@ -73,6 +75,7 @@ data class VideoDetail(
     val hasMpdStream: Boolean,
     val qualities: List<StreamQualityOption>,
     val defaultStreamUrl: String?,
+    val defaultAudioUrl: String? = null,
     val nextVideo: VideoCard?,
 )
 

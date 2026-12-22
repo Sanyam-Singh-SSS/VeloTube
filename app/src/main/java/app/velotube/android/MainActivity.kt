@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import app.velotube.android.data.PlaybackEngine
 import app.velotube.android.data.PlaybackStateHolder
 import app.velotube.android.service.PlaybackService
 import app.velotube.android.theme.VeloTubeTheme
@@ -37,15 +38,13 @@ class MainActivity : ComponentActivity() {
         app = application as VeloTubeApp
         initialVideoId = extractVideoId(intent)
 
-        // Bind to background MediaSessionService
+        // Single persistent ExoPlayer shared with PlaybackService (zero Surface swapping!)
+        playback.player = PlaybackEngine.getOrCreatePlayer(this)
+
+        // Bind to background MediaSessionService for notification & lockscreen controls
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val future = MediaController.Builder(this, token).buildAsync()
         controllerFuture = future
-        future.addListener({
-            runCatching {
-                playback.player = future.get()
-            }
-        }, MoreExecutors.directExecutor())
 
         setContent {
             val settings by app.preferencesStore.state.collectAsState()

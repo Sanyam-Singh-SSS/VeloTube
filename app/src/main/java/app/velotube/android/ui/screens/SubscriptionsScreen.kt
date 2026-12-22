@@ -73,6 +73,13 @@ fun SubscriptionsScreen(
         isLoading = true
         runCatching { repository.loadSubscriptions() }
             .onSuccess { (ch, sec) ->
+                ch.forEach { c ->
+                    val cid = c.channelId ?: c.id
+                    val thumb = c.thumbnailUrl
+                    if (cid.isNotBlank() && !thumb.isNullOrBlank()) {
+                        cache.channelAvatars[cid] = thumb
+                    }
+                }
                 cache.subsChannels = ch
                 cache.subsSections = sec
                 cache.subsLoaded = true

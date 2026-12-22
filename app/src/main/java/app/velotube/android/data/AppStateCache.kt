@@ -37,6 +37,9 @@ class AppStateCache {
     var lastShortPositionMs by mutableLongStateOf(0L)
     val shortStreamUrls = ConcurrentHashMap<String, String>()
 
+    // Channel logo cache (populated from Subscriptions, VideoDetail, and Channel loads)
+    val channelAvatars = ConcurrentHashMap<String, String>()
+
     fun clearAccountData() {
         homeSections.clear()
         subsChannels = emptyList()

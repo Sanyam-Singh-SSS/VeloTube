@@ -28,22 +28,27 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
     private val service: ServiceManager by lazy { YouTubeServiceManager.instance() }
 
     private fun MediaItem.toVideoCard(): VideoCard {
-        val rawTitle = title.orEmpty().ifBlank { "Untitled" }
+        val rawTitle = title.orEmpty().trim()
         val authorName = author.orEmpty().ifBlank {
             secondTitle?.toString()?.substringBefore(" • ").orEmpty()
         }
         val subtitleText = secondTitle?.toString().orEmpty().ifBlank { authorName }
+        val isShortFlag = isShorts ||
+            badgeText.equals("SHORTS", ignoreCase = true) ||
+            (rawTitle.contains("#shorts", ignoreCase = true) && durationMs in 1L..62_000L)
         return VideoCard(
             id = videoId ?: playlistId ?: channelId ?: id.toString(),
             title = rawTitle,
             channelName = authorName,
             channelId = channelId,
+            channelAvatarUrl = if (type == MediaItem.TYPE_CHANNEL) cardImageUrl else null,
             subtitle = subtitleText,
-            thumbnailUrl = cardImageUrl ?: backgroundImageUrl,
+            thumbnailUrl = cardImageUrl?.takeIf { it.isNotBlank() }
+                ?: backgroundImageUrl?.takeIf { it.isNotBlank() },
             durationMs = durationMs,
             badgeText = badgeText,
             isLive = isLive,
-            isShorts = isShorts,
+            isShorts = isShortFlag,
             isChannel = type == MediaItem.TYPE_CHANNEL,
             isPlaylist = type == MediaItem.TYPE_PLAYLIST,
             percentWatched = percentWatched,
@@ -52,12 +57,19 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         )
     }
 
+    private fun VideoCard.isValidFeedCard(): Boolean {
+        return id.isNotBlank() &&
+            title.isNotBlank() &&
+            !title.equals("Untitled", ignoreCase = true) &&
+            !thumbnailUrl.isNullOrBlank()
+    }
+
     private fun List<MediaGroup>?.toFeedSections(): List<FeedSection> {
         if (this.isNullOrEmpty()) return emptyList()
         return mapNotNull { group ->
             val items = group.mediaItems
                 ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
-                ?.filter { it.id.isNotBlank() }
+                ?.filter { it.isValidFeedCard() }
                 .orEmpty()
             if (items.isEmpty()) null
             else FeedSection(
@@ -72,7 +84,7 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         if (this == null) return null
         val items = mediaItems
             ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
-            ?.filter { it.id.isNotBlank() }
+            ?.filter { it.isValidFeedCard() }
             .orEmpty()
         if (items.isEmpty()) return null
         return FeedSection(
@@ -297,36 +309,82 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             }
         }
 
-        val qualities = buildList {
+        // Pick best audio stream from adaptiveFormats (prefer AAC/mp4a for OMX.qcom hardware stability)
+        val bestAudioUrl: String? = formatInfo?.adaptiveFormats
+            ?.filter { fmt ->
+                !fmt.url.isNullOrBlank() && fmt.mimeType.orEmpty().startsWith("audio/", ignoreCase = true)
+            }
+            ?.sortedWith(
+                compareByDescending<com.liskovsoft.mediaserviceinterfaces.data.MediaFormat> {
+                    it.mimeType.orEmpty().contains("mp4a", ignoreCase = true)
+                }.thenByDescending {
+                    it.bitrate?.toLongOrNull() ?: 0L
+                }
+            )
+            ?.firstOrNull()
+            ?.url
+
+        // Extract ALL adaptive DASH video formats (480p, 720p, 1080p, 1440p, 4K — H.264 / VP9 / AV1)
+        val adaptiveQualities = buildList {
+            if (!bestAudioUrl.isNullOrBlank()) {
+                formatInfo?.adaptiveFormats?.forEach { fmt ->
+                    val url = fmt.url ?: return@forEach
+                    val mime = fmt.mimeType.orEmpty()
+                    if (!mime.startsWith("video/", ignoreCase = true)) return@forEach
+                    val h = fmt.height
+                    if (h <= 0) return@forEach
+                    val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() } ?: "${h}p"
+                    val codecTag = when {
+                        mime.contains("avc", ignoreCase = true) -> "H.264"
+                        mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true) -> "VP9"
+                        mime.contains("av01", ignoreCase = true) -> "AV1"
+                        else -> ""
+                    }
+                    val label = if (codecTag.isNotEmpty() && !baseLabel.contains(codecTag, ignoreCase = true)) {
+                        "$baseLabel · $codecTag"
+                    } else baseLabel
+                    add(
+                        StreamQualityOption(
+                            label = label,
+                            height = h,
+                            url = url,
+                            audioUrl = bestAudioUrl,
+                            mimeType = mime,
+                            isDash = true,
+                        )
+                    )
+                }
+            }
+        }
+
+        // Also include progressive formats (usually 360p MP4 H.264) as universal fallback
+        val progressiveQualities = buildList {
             formatInfo?.urlFormats?.forEach { fmt ->
                 val url = fmt.url ?: return@forEach
                 val h = fmt.height
                 val mime = fmt.mimeType.orEmpty()
                 val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() }
-                    ?: if (h > 0) "${h}p" else (fmt.quality ?: "Auto")
-                val codecTag = when {
-                    mime.contains("avc", ignoreCase = true) -> "H.264"
-                    mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true) -> "VP9"
-                    mime.contains("av01", ignoreCase = true) -> "AV1"
-                    else -> ""
-                }
-                val label = if (codecTag.isNotEmpty() && !baseLabel.contains(codecTag, ignoreCase = true)) {
-                    "$baseLabel · $codecTag"
-                } else baseLabel
+                    ?: if (h > 0) "${h}p" else (fmt.quality ?: "360p")
+                val label = "$baseLabel · MP4"
                 add(
                     StreamQualityOption(
                         label = label,
                         height = if (h > 0) h else 360,
                         url = url,
+                        audioUrl = null,
                         mimeType = mime,
                         isDash = false,
                     )
                 )
             }
-        }.distinctBy { it.label }.sortedWith(
-            compareByDescending<StreamQualityOption> { it.mimeType.matchesCodec(preferredCodec) }
-                .thenByDescending { it.height }
-        )
+        }
+
+        val qualities = (adaptiveQualities + progressiveQualities)
+            .distinctBy { it.label }
+            .sortedWith(
+                compareByDescending<StreamQualityOption> { it.mimeType.matchesCodec(preferredCodec) }
+                    .thenByDescending { it.height }
+            )
 
         val hlsUrl = formatInfo?.hlsManifestUrl?.takeIf { it.isNotBlank() }
         val dashUrl = formatInfo?.dashManifestUrl?.takeIf { it.isNotBlank() }
@@ -334,14 +392,14 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
 
         val codecMatches = qualities.filter { it.mimeType.matchesCodec(preferredCodec) }
         val pool = codecMatches.ifEmpty { qualities }
-        val bestProgressive = pool.firstOrNull { it.height == preferredHeight }?.url
-            ?: pool.firstOrNull { it.height <= preferredHeight }?.url
-            ?: pool.firstOrNull()?.url
+        val chosenOption = pool.firstOrNull { it.height == preferredHeight }
+            ?: pool.firstOrNull { it.height <= preferredHeight }
+            ?: pool.firstOrNull()
 
         val suggestions = metadata?.suggestions
             ?.flatMap { it.mediaItems.orEmpty() }
             ?.mapNotNull { runCatching { it.toVideoCard() }.getOrNull() }
-            ?.filter { it.id.isNotBlank() && it.id != videoId }
+            ?.filter { it.isValidFeedCard() && it.id != videoId }
             .orEmpty()
 
         val chapters = metadata?.chapters?.map {
@@ -379,9 +437,20 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             dashUrl = dashUrl,
             hasMpdStream = hasMpdStream,
             qualities = qualities,
-            defaultStreamUrl = bestProgressive ?: hlsUrl ?: dashUrl,
+            defaultStreamUrl = chosenOption?.url ?: hlsUrl ?: dashUrl,
+            defaultAudioUrl = chosenOption?.audioUrl,
             nextVideo = metadata?.nextVideo?.let { runCatching { it.toVideoCard() }.getOrNull() },
         )
+    }
+
+    suspend fun getChannelAvatar(channelId: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val ch = service.contentService.getChannelObserve(channelId).blockingFirst(emptyList())
+            ch.asSequence()
+                .flatMap { it.mediaItems.orEmpty().asSequence() }
+                .firstOrNull { it.type == MediaItem.TYPE_CHANNEL && !it.cardImageUrl.isNullOrBlank() }
+                ?.cardImageUrl
+        }.getOrNull()
     }
 
     suspend fun getQuickStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {

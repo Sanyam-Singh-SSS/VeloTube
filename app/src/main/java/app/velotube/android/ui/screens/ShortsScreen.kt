@@ -24,7 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -43,6 +43,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -60,12 +61,19 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.velotube.android.data.AppStateCache
+import app.velotube.android.data.PlaybackEngine
 import app.velotube.android.data.VideoCard
 import app.velotube.android.data.YouTubeRepository
 import app.velotube.android.ui.components.ExpressiveLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
+/**
+ * Single persistent ExoPlayer + single persistent PlayerView OUTSIDE VerticalPager.
+ * Swiping swaps ONLY the MediaItem on the same player & attached Surface—ZERO setOutputSurface()
+ * calls, ZERO codec teardown between swipes (OMX.qcom safe on Android 17).
+ * Safe teardown order on exit: stop() -> clearMediaItems() -> release().
+ */
 @OptIn(UnstableApi::class)
 @Composable
 fun ShortsScreen(
@@ -81,33 +89,38 @@ fun ShortsScreen(
     val shorts = cache.shortsList
     var isLoading by remember { mutableStateOf(!cache.shortsLoaded && shorts.isEmpty()) }
 
-    fun createFastShortPlayer(): ExoPlayer {
+    val shortsPlayer = remember {
         val lc = DefaultLoadControl.Builder()
             .setBufferDurationsMs(4_000, 14_000, 600, 1_200)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
-        return ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context)
             .setLoadControl(lc)
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = true
             }
     }
 
-    // Two lightweight players: active + standby preloader for instant swipe
-    val shortsPlayer = remember { createFastShortPlayer().apply { playWhenReady = true } }
-    val preloadPlayer = remember { createFastShortPlayer().apply { playWhenReady = false } }
-    var preloadedVideoId by remember { mutableStateOf<String?>(null) }
+    var isVideoReady by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                isVideoReady = true
+            }
+        }
+        shortsPlayer.addListener(listener)
         onDispose {
             cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+            shortsPlayer.removeListener(listener)
+            // Safe OMX.qcom teardown: stop & clear BEFORE releasing player/surface
+            PlaybackEngine.safeStopAndClear(shortsPlayer)
             shortsPlayer.release()
-            preloadPlayer.release()
         }
     }
 
-    // Only load Shorts feed once per session (never refresh on every tab switch)
     LaunchedEffect(Unit) {
         if (!cache.shortsLoaded || cache.shortsList.isEmpty()) {
             isLoading = true
@@ -121,15 +134,8 @@ fun ShortsScreen(
     }
 
     if (isLoading) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-        ) {
-            ExpressiveLoader(
-                modifier = Modifier.fillMaxSize(),
-                message = "Loading Shorts...",
-            )
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            ExpressiveLoader(modifier = Modifier.fillMaxSize(), message = "Loading Shorts...")
             ShortsBackButton(
                 onClick = onBack,
                 modifier = Modifier
@@ -143,9 +149,7 @@ fun ShortsScreen(
 
     if (shorts.isEmpty()) {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background),
+            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
             contentAlignment = Alignment.Center,
         ) {
             ShortsBackButton(
@@ -166,11 +170,10 @@ fun ShortsScreen(
 
     val initialPage = cache.lastShortIndex.coerceIn(0, (shorts.size - 1).coerceAtLeast(0))
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { shorts.size })
-    var activePageUrl by remember { mutableStateOf<String?>(null) }
     var isPaused by remember { mutableStateOf(false) }
 
-    // Preload stream URLs for the next 3 Shorts + buffer next Short in standby player
-    fun preloadUpcoming(currentIndex: Int) {
+    // Pre-resolve stream URLs for the next 3 Shorts (no extra hardware decoder instances!)
+    fun preloadUpcomingUrls(currentIndex: Int) {
         for (offset in 1..3) {
             val next = shorts.getOrNull(currentIndex + offset) ?: continue
             if (!cache.shortStreamUrls.containsKey(next.id)) {
@@ -178,28 +181,15 @@ fun ShortsScreen(
                     val resolved = repository.getQuickStreamUrl(next.id)
                     if (resolved != null) {
                         cache.shortStreamUrls[next.id] = resolved
-                        if (offset == 1 && preloadedVideoId != next.id) {
-                            preloadedVideoId = next.id
-                            preloadPlayer.setMediaItem(MediaItem.fromUri(resolved))
-                            preloadPlayer.prepare()
-                            preloadPlayer.playWhenReady = false
-                        }
                     }
-                }
-            } else if (offset == 1 && preloadedVideoId != next.id) {
-                val cachedUrl = cache.shortStreamUrls[next.id]
-                if (cachedUrl != null) {
-                    preloadedVideoId = next.id
-                    preloadPlayer.setMediaItem(MediaItem.fromUri(cachedUrl))
-                    preloadPlayer.prepare()
-                    preloadPlayer.playWhenReady = false
                 }
             }
         }
     }
 
-    LaunchedEffect(pagerState.currentPage, shorts) {
-        val page = pagerState.currentPage
+    // Swap ONLY the MediaItem on the single persistent player & surface when page settles
+    LaunchedEffect(pagerState.settledPage, shorts) {
+        val page = pagerState.settledPage
         val current = shorts.getOrNull(page) ?: return@LaunchedEffect
 
         val isResumingSameShort = page == cache.lastShortIndex && cache.lastShortPositionMs > 500L
@@ -207,32 +197,55 @@ fun ShortsScreen(
         cache.lastShortIndex = page
         if (!isResumingSameShort) cache.lastShortPositionMs = 0L
 
-        activePageUrl = null
         isPaused = false
-        shortsPlayer.stop()
+        isVideoReady = false
 
         val url = cache.shortStreamUrls[current.id] ?: repository.getQuickStreamUrl(current.id)?.also {
             cache.shortStreamUrls[current.id] = it
         }
         if (url != null) {
-            activePageUrl = url
+            // Reuse same ExoPlayer & attached Surface — NO stop/clearSurface between swipes!
             shortsPlayer.setMediaItem(MediaItem.fromUri(url), resumePos)
             shortsPlayer.prepare()
             shortsPlayer.playWhenReady = true
         }
 
-        // Preload next 3 shorts for instant swiping
-        preloadUpcoming(page)
+        preloadUpcomingUrls(page)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        // 1. SINGLE PERSISTENT PlayerView outside VerticalPager (never detached/recreated on swipe!)
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    keepScreenOn = true
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    player = shortsPlayer
+                }
+            },
+            update = { view ->
+                if (view.player !== shortsPlayer) {
+                    view.player = shortsPlayer
+                }
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .alpha(if (isVideoReady) 1f else 0f),
+        )
+
+        // 2. VerticalPager renders ONLY lightweight thumbnails & overlays (zero PlayerViews inside!)
         VerticalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val item = shorts[page]
-            val isCurrent = page == pagerState.currentPage
+            val isCurrent = page == pagerState.settledPage
 
             Box(
                 modifier = Modifier
@@ -244,27 +257,12 @@ fun ShortsScreen(
                         }
                     },
             ) {
-                AsyncImage(
-                    model = item.thumbnailUrl,
-                    contentDescription = item.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                if (isCurrent && activePageUrl != null) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                )
-                                player = shortsPlayer
-                            }
-                        },
-                        update = { it.player = shortsPlayer },
+                // Show thumbnail until first frame of this Short renders on the shared Surface
+                if (!isCurrent || !isVideoReady) {
+                    AsyncImage(
+                        model = item.thumbnailUrl,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -287,7 +285,6 @@ fun ShortsScreen(
                     }
                 }
 
-                // Bottom scrim (cheap gradient, zero blur)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -305,11 +302,7 @@ fun ShortsScreen(
                         .fillMaxWidth()
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
-                        .padding(
-                            start = 16.dp,
-                            end = 12.dp,
-                            bottom = 18.dp,
-                        ),
+                        .padding(start = 16.dp, end = 12.dp, bottom = 18.dp),
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -374,7 +367,7 @@ fun ShortsScreen(
                             },
                         )
                         ShortActionPill(
-                            icon = Icons.Rounded.Comment,
+                            icon = Icons.AutoMirrored.Rounded.Comment,
                             label = "Comments",
                             onClick = {
                                 cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
