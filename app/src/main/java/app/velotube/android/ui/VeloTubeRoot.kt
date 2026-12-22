@@ -2,8 +2,15 @@ package app.velotube.android.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -23,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.velotube.android.data.AccountInfo
+import app.velotube.android.data.AppStateCache
 import app.velotube.android.data.PlaybackStateHolder
 import app.velotube.android.data.PreferencesStore
 import app.velotube.android.data.VideoCard
@@ -46,7 +54,6 @@ sealed interface OverlayRoute {
     data object Search : OverlayRoute
     data object Settings : OverlayRoute
     data class Channel(val channelId: String, val name: String) : OverlayRoute
-    data class Watch(val videoId: String, val card: VideoCard? = null) : OverlayRoute
 }
 
 @Composable
@@ -61,8 +68,16 @@ fun VeloTubeRoot(
     val settings by preferencesStore.state.collectAsState()
     val nowPlaying by playback.state.collectAsState()
 
+    val cache = remember { AppStateCache() }
+
     var selectedTab by remember { mutableStateOf(VeloTab.HOME) }
     var overlay by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
+
+    // Keep Watch player state separate so minimizing animates cleanly into the MiniPlayer pill!
+    var watchExpanded by remember { mutableStateOf(false) }
+    var activeWatchId by remember { mutableStateOf<String?>(null) }
+    var activeWatchCard by remember { mutableStateOf<VideoCard?>(null) }
+
     var showSignInDialog by remember { mutableStateOf(false) }
     var refreshKey by remember { mutableIntStateOf(0) }
     var accounts by remember { mutableStateOf<List<AccountInfo>>(emptyList()) }
@@ -76,7 +91,9 @@ fun VeloTubeRoot(
     LaunchedEffect(Unit) {
         refreshAccounts()
         if (!initialVideoId.isNullOrBlank()) {
-            overlay = OverlayRoute.Watch(initialVideoId)
+            activeWatchId = initialVideoId
+            activeWatchCard = null
+            watchExpanded = true
         }
     }
 
@@ -88,9 +105,9 @@ fun VeloTubeRoot(
         }
     }
 
-    // Handle system Back cleanly
-    BackHandler(enabled = overlay != OverlayRoute.None || selectedTab != VeloTab.HOME) {
+    BackHandler(enabled = watchExpanded || overlay != OverlayRoute.None || selectedTab != VeloTab.HOME) {
         when {
+            watchExpanded -> watchExpanded = false
             overlay != OverlayRoute.None -> overlay = OverlayRoute.None
             else -> selectedTab = VeloTab.HOME
         }
@@ -98,13 +115,17 @@ fun VeloTubeRoot(
 
     val openVideo: (VideoCard) -> Unit = { card ->
         if (card.isChannel) {
+            watchExpanded = false
             overlay = OverlayRoute.Channel(card.channelId ?: card.id, card.title)
         } else {
-            overlay = OverlayRoute.Watch(card.id, card)
+            activeWatchId = card.id
+            activeWatchCard = card
+            watchExpanded = true
         }
     }
 
     val openChannel: (String, String) -> Unit = { cid, name ->
+        watchExpanded = false
         overlay = OverlayRoute.Channel(cid, name)
     }
 
@@ -116,18 +137,17 @@ fun VeloTubeRoot(
     val selectedAccount = accounts.firstOrNull { it.isSelected } ?: accounts.firstOrNull()
     val bottomChromeHeight = if (nowPlaying.videoId != null) 152.dp else 86.dp
 
-    // In PiP mode show pure video
     if (isInPipMode) {
-        val watchId = (overlay as? OverlayRoute.Watch)?.videoId ?: nowPlaying.videoId
+        val watchId = activeWatchId ?: nowPlaying.videoId
         if (watchId != null) {
             WatchScreen(
                 videoId = watchId,
-                fallbackCard = (overlay as? OverlayRoute.Watch)?.card,
+                fallbackCard = activeWatchCard,
                 repository = repository,
                 playback = playback,
                 nowPlaying = nowPlaying,
                 isInPipMode = true,
-                onMinimize = { overlay = OverlayRoute.None },
+                onMinimize = { watchExpanded = false },
                 onEnterPip = onEnterPip,
                 onVideoClick = openVideo,
                 onChannelClick = openChannel,
@@ -141,7 +161,7 @@ fun VeloTubeRoot(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Primary Content Layer
+        // Primary Content Layer (tabs & non-watch overlays)
         when (val current = overlay) {
             is OverlayRoute.Search -> {
                 SearchScreen(
@@ -172,30 +192,19 @@ fun VeloTubeRoot(
                 )
             }
 
-            is OverlayRoute.Watch -> {
-                WatchScreen(
-                    videoId = current.videoId,
-                    fallbackCard = current.card,
-                    repository = repository,
-                    playback = playback,
-                    nowPlaying = nowPlaying,
-                    isInPipMode = false,
-                    onMinimize = { overlay = OverlayRoute.None },
-                    onEnterPip = onEnterPip,
-                    onVideoClick = openVideo,
-                    onChannelClick = openChannel,
-                )
-            }
-
             OverlayRoute.None -> {
                 AnimatedContent(
                     targetState = selectedTab,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    transitionSpec = {
+                        fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) togetherWith
+                            fadeOut(spring(stiffness = Spring.StiffnessMedium))
+                    },
                     label = "tab_content",
                 ) { tab ->
                     when (tab) {
                         VeloTab.HOME -> HomeScreen(
                             repository = repository,
+                            cache = cache,
                             accountAvatarUrl = selectedAccount?.avatarUrl,
                             isSignedIn = isSignedIn,
                             refreshKey = refreshKey,
@@ -208,13 +217,16 @@ fun VeloTubeRoot(
 
                         VeloTab.SHORTS -> ShortsScreen(
                             repository = repository,
+                            cache = cache,
+                            onBack = { selectedTab = VeloTab.HOME },
                             onOpenFullPlayer = openVideo,
                             onChannelClick = openChannel,
-                            bottomPadding = PaddingValues(bottom = bottomChromeHeight),
+                            bottomPadding = PaddingValues(bottom = 0.dp),
                         )
 
                         VeloTab.SUBS -> SubscriptionsScreen(
                             repository = repository,
+                            cache = cache,
                             isSignedIn = isSignedIn,
                             refreshKey = refreshKey,
                             onSignInClick = { showSignInDialog = true },
@@ -225,18 +237,21 @@ fun VeloTubeRoot(
 
                         VeloTab.LIBRARY -> LibraryScreen(
                             repository = repository,
+                            cache = cache,
                             accounts = accounts,
                             isSignedIn = isSignedIn,
                             refreshKey = refreshKey,
                             onSignInClick = { showSignInDialog = true },
                             onSignOutClick = {
                                 repository.signOut()
+                                cache.clearAccountData()
                                 refreshAccounts()
                                 refreshKey++
                             },
                             onSelectAccount = { acc ->
                                 acc.rawAccount?.let {
                                     repository.selectAccount(it)
+                                    cache.clearAccountData()
                                     refreshAccounts()
                                     refreshKey++
                                 }
@@ -251,19 +266,46 @@ fun VeloTubeRoot(
         }
 
         // Persistent MiniPlayer + Floating Expressive Nav Bar
-        val showChrome = overlay !is OverlayRoute.Watch && overlay !is OverlayRoute.Settings
-        if (showChrome) {
-            Column(
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                MiniPlayerBar(
-                    nowPlaying = nowPlaying,
-                    onOpen = {
-                        nowPlaying.videoId?.let { overlay = OverlayRoute.Watch(it) }
-                    },
-                    onTogglePlay = { playback.togglePlayPause() },
-                    onClose = { playback.stop() },
-                )
+        // Auto-hides on Shorts (and when Watch player is expanded or Settings is open)
+        val isOnShorts = overlay == OverlayRoute.None && selectedTab == VeloTab.SHORTS
+        val showChrome = !watchExpanded && overlay !is OverlayRoute.Settings && !isOnShorts
+
+        AnimatedVisibility(
+            visible = showChrome,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 400f),
+            ) + fadeIn(spring(stiffness = Spring.StiffnessMedium)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+            ) + fadeOut(spring(stiffness = Spring.StiffnessHigh)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            Column {
+                AnimatedVisibility(
+                    visible = nowPlaying.videoId != null,
+                    enter = slideInVertically(
+                        initialOffsetY = { it / 2 },
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = 420f),
+                    ) + fadeIn(),
+                    exit = slideOutVertically(
+                        targetOffsetY = { it / 2 },
+                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                    ) + fadeOut(),
+                ) {
+                    MiniPlayerBar(
+                        nowPlaying = nowPlaying,
+                        onOpen = {
+                            nowPlaying.videoId?.let {
+                                activeWatchId = it
+                                watchExpanded = true
+                            }
+                        },
+                        onTogglePlay = { playback.togglePlayPause() },
+                        onClose = { playback.stop() },
+                    )
+                }
                 ExpressiveFloatingNavBar(
                     tabs = activeTabs,
                     selectedTab = selectedTab,
@@ -274,6 +316,41 @@ fun VeloTubeRoot(
                 )
             }
         }
+
+        // Animated Full Watch Player Overlay (springs smoothly down into the MiniPlayer pill!)
+        AnimatedVisibility(
+            visible = watchExpanded && activeWatchId != null,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
+            ) + scaleIn(
+                initialScale = 0.92f,
+                animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
+            ) + fadeIn(spring(stiffness = Spring.StiffnessMedium)),
+            exit = slideOutVertically(
+                targetOffsetY = { (it * 0.85f).toInt() },
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+            ) + scaleOut(
+                targetScale = 0.84f,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+            ) + fadeOut(spring(stiffness = Spring.StiffnessMedium)),
+        ) {
+            val wId = activeWatchId
+            if (wId != null) {
+                WatchScreen(
+                    videoId = wId,
+                    fallbackCard = activeWatchCard,
+                    repository = repository,
+                    playback = playback,
+                    nowPlaying = nowPlaying,
+                    isInPipMode = false,
+                    onMinimize = { watchExpanded = false },
+                    onEnterPip = onEnterPip,
+                    onVideoClick = openVideo,
+                    onChannelClick = openChannel,
+                )
+            }
+        }
     }
 
     if (showSignInDialog) {
@@ -281,6 +358,7 @@ fun VeloTubeRoot(
             repository = repository,
             onDismiss = { showSignInDialog = false },
             onSignedIn = {
+                cache.clearAccountData()
                 refreshAccounts()
                 refreshKey++
             },

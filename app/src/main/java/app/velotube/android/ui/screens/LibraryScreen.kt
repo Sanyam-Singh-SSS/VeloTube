@@ -56,6 +56,7 @@ import coil.compose.AsyncImage
 @Composable
 fun LibraryScreen(
     repository: YouTubeRepository,
+    cache: app.velotube.android.data.AppStateCache,
     accounts: List<AccountInfo>,
     isSignedIn: Boolean,
     refreshKey: Int,
@@ -66,19 +67,22 @@ fun LibraryScreen(
     onVideoClick: (VideoCard) -> Unit,
     bottomPadding: PaddingValues,
 ) {
-    var history by remember { mutableStateOf<FeedSection?>(null) }
-    var playlists by remember { mutableStateOf<List<FeedSection>>(emptyList()) }
+    val history = cache.historySection
+    val playlists = cache.playlistsSections
     var isLoading by remember { mutableStateOf(false) }
 
     LaunchedEffect(isSignedIn, refreshKey) {
         if (!isSignedIn) {
-            history = null
-            playlists = emptyList()
+            cache.historySection = null
+            cache.playlistsSections = emptyList()
+            cache.libraryLoaded = false
             return@LaunchedEffect
         }
+        if (cache.libraryLoaded) return@LaunchedEffect
         isLoading = true
-        history = runCatching { repository.loadHistory() }.getOrNull()
-        playlists = runCatching { repository.loadPlaylists() }.getOrDefault(emptyList())
+        cache.historySection = runCatching { repository.loadHistory() }.getOrNull()
+        cache.playlistsSections = runCatching { repository.loadPlaylists() }.getOrDefault(emptyList())
+        cache.libraryLoaded = true
         isLoading = false
     }
 

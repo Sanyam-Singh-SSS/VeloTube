@@ -50,6 +50,7 @@ import coil.compose.AsyncImage
 @Composable
 fun SubscriptionsScreen(
     repository: YouTubeRepository,
+    cache: app.velotube.android.data.AppStateCache,
     isSignedIn: Boolean,
     refreshKey: Int,
     onSignInClick: () -> Unit,
@@ -57,21 +58,24 @@ fun SubscriptionsScreen(
     onChannelClick: (String, String) -> Unit,
     bottomPadding: PaddingValues,
 ) {
-    var channels by remember { mutableStateOf<List<VideoCard>>(emptyList()) }
-    var sections by remember { mutableStateOf<List<FeedSection>>(emptyList()) }
+    val channels = cache.subsChannels
+    val sections = cache.subsSections
     var isLoading by remember { mutableStateOf(false) }
 
     LaunchedEffect(isSignedIn, refreshKey) {
         if (!isSignedIn) {
-            channels = emptyList()
-            sections = emptyList()
+            cache.subsChannels = emptyList()
+            cache.subsSections = emptyList()
+            cache.subsLoaded = false
             return@LaunchedEffect
         }
+        if (cache.subsLoaded) return@LaunchedEffect
         isLoading = true
         runCatching { repository.loadSubscriptions() }
             .onSuccess { (ch, sec) ->
-                channels = ch
-                sections = sec
+                cache.subsChannels = ch
+                cache.subsSections = sec
+                cache.subsLoaded = true
             }
         isLoading = false
     }

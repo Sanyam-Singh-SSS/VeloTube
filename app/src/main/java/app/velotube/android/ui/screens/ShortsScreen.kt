@@ -13,14 +13,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Comment
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
@@ -36,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,50 +55,89 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import app.velotube.android.data.AppStateCache
 import app.velotube.android.data.VideoCard
 import app.velotube.android.data.YouTubeRepository
 import app.velotube.android.ui.components.ExpressiveLoader
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 
 @OptIn(UnstableApi::class)
 @Composable
 fun ShortsScreen(
     repository: YouTubeRepository,
+    cache: AppStateCache,
+    onBack: () -> Unit,
     onOpenFullPlayer: (VideoCard) -> Unit,
     onChannelClick: (String, String) -> Unit,
     bottomPadding: PaddingValues,
 ) {
     val context = LocalContext.current
-    var shorts by remember { mutableStateOf<List<VideoCard>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+    val shorts = cache.shortsList
+    var isLoading by remember { mutableStateOf(!cache.shortsLoaded && shorts.isEmpty()) }
 
-    val shortsPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            playWhenReady = true
+    fun createFastShortPlayer(): ExoPlayer {
+        val lc = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4_000, 14_000, 600, 1_200)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+        return ExoPlayer.Builder(context)
+            .setLoadControl(lc)
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+            }
+    }
+
+    // Two lightweight players: active + standby preloader for instant swipe
+    val shortsPlayer = remember { createFastShortPlayer().apply { playWhenReady = true } }
+    val preloadPlayer = remember { createFastShortPlayer().apply { playWhenReady = false } }
+    var preloadedVideoId by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+            shortsPlayer.release()
+            preloadPlayer.release()
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { shortsPlayer.release() }
-    }
-
+    // Only load Shorts feed once per session (never refresh on every tab switch)
     LaunchedEffect(Unit) {
-        isLoading = true
-        shorts = repository.loadShorts()
-        isLoading = false
+        if (!cache.shortsLoaded || cache.shortsList.isEmpty()) {
+            isLoading = true
+            val fetched = repository.loadShorts()
+            if (fetched.isNotEmpty()) {
+                cache.shortsList = fetched
+                cache.shortsLoaded = true
+            }
+            isLoading = false
+        }
     }
 
     if (isLoading) {
-        ExpressiveLoader(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black),
-            message = "Loading Shorts...",
-        )
+        ) {
+            ExpressiveLoader(
+                modifier = Modifier.fillMaxSize(),
+                message = "Loading Shorts...",
+            )
+            ShortsBackButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(14.dp),
+            )
+        }
         return
     }
 
@@ -105,6 +148,13 @@ fun ShortsScreen(
                 .background(MaterialTheme.colorScheme.background),
             contentAlignment = Alignment.Center,
         ) {
+            ShortsBackButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(14.dp),
+            )
             Text(
                 text = "No Shorts available right now",
                 style = MaterialTheme.typography.titleMedium,
@@ -114,182 +164,270 @@ fun ShortsScreen(
         return
     }
 
-    val pagerState = rememberPagerState(pageCount = { shorts.size })
+    val initialPage = cache.lastShortIndex.coerceIn(0, (shorts.size - 1).coerceAtLeast(0))
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { shorts.size })
     var activePageUrl by remember { mutableStateOf<String?>(null) }
     var isPaused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pagerState.currentPage, shorts) {
-        val current = shorts.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
-        activePageUrl = null
-        isPaused = false
-        shortsPlayer.stop()
-        val url = repository.getQuickStreamUrl(current.id)
-        if (url != null) {
-            activePageUrl = url
-            shortsPlayer.setMediaItem(MediaItem.fromUri(url))
-            shortsPlayer.prepare()
-            shortsPlayer.playWhenReady = true
+    // Preload stream URLs for the next 3 Shorts + buffer next Short in standby player
+    fun preloadUpcoming(currentIndex: Int) {
+        for (offset in 1..3) {
+            val next = shorts.getOrNull(currentIndex + offset) ?: continue
+            if (!cache.shortStreamUrls.containsKey(next.id)) {
+                scope.launch {
+                    val resolved = repository.getQuickStreamUrl(next.id)
+                    if (resolved != null) {
+                        cache.shortStreamUrls[next.id] = resolved
+                        if (offset == 1 && preloadedVideoId != next.id) {
+                            preloadedVideoId = next.id
+                            preloadPlayer.setMediaItem(MediaItem.fromUri(resolved))
+                            preloadPlayer.prepare()
+                            preloadPlayer.playWhenReady = false
+                        }
+                    }
+                }
+            } else if (offset == 1 && preloadedVideoId != next.id) {
+                val cachedUrl = cache.shortStreamUrls[next.id]
+                if (cachedUrl != null) {
+                    preloadedVideoId = next.id
+                    preloadPlayer.setMediaItem(MediaItem.fromUri(cachedUrl))
+                    preloadPlayer.prepare()
+                    preloadPlayer.playWhenReady = false
+                }
+            }
         }
     }
 
-    VerticalPager(
-        state = pagerState,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black),
-    ) { page ->
-        val item = shorts[page]
-        val isCurrent = page == pagerState.currentPage
+    LaunchedEffect(pagerState.currentPage, shorts) {
+        val page = pagerState.currentPage
+        val current = shorts.getOrNull(page) ?: return@LaunchedEffect
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable {
-                    if (isCurrent) {
-                        isPaused = !isPaused
-                        shortsPlayer.playWhenReady = !isPaused
-                    }
-                },
-        ) {
-            // Thumbnail placeholder underneath
-            AsyncImage(
-                model = item.thumbnailUrl,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
+        val isResumingSameShort = page == cache.lastShortIndex && cache.lastShortPositionMs > 500L
+        val resumePos = if (isResumingSameShort) cache.lastShortPositionMs else 0L
+        cache.lastShortIndex = page
+        if (!isResumingSameShort) cache.lastShortPositionMs = 0L
 
-            if (isCurrent && activePageUrl != null) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            player = shortsPlayer
-                        }
-                    },
-                    update = { it.player = shortsPlayer },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+        activePageUrl = null
+        isPaused = false
+        shortsPlayer.stop()
 
-            if (isCurrent && isPaused) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(72.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x88000000)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "Paused",
-                        tint = Color.White,
-                        modifier = Modifier.size(44.dp),
-                    )
-                }
-            }
+        val url = cache.shortStreamUrls[current.id] ?: repository.getQuickStreamUrl(current.id)?.also {
+            cache.shortStreamUrls[current.id] = it
+        }
+        if (url != null) {
+            activePageUrl = url
+            shortsPlayer.setMediaItem(MediaItem.fromUri(url), resumePos)
+            shortsPlayer.prepare()
+            shortsPlayer.playWhenReady = true
+        }
 
-            // Bottom gradient scrim for readable metadata (cheap linear gradient, zero blur)
+        // Preload next 3 shorts for instant swiping
+        preloadUpcoming(page)
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        VerticalPager(
+            state = pagerState,
+            beyondViewportPageCount = 1,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            val item = shorts[page]
+            val isCurrent = page == pagerState.currentPage
+
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(240.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color(0xCC000000))
-                        )
-                    ),
-            )
-
-            // Bottom metadata & right-hand expressive action pills
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart)
-                    .padding(
-                        start = 16.dp,
-                        end = 12.dp,
-                        bottom = bottomPadding.calculateBottomPadding() + 20.dp,
-                    ),
-                verticalAlignment = Alignment.Bottom,
+                    .fillMaxSize()
+                    .clickable {
+                        if (isCurrent) {
+                            isPaused = !isPaused
+                            shortsPlayer.playWhenReady = !isPaused
+                        }
+                    },
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
-                            item.channelId?.let { onChannelClick(it, item.channelName) }
+                AsyncImage(
+                    model = item.thumbnailUrl,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                if (isCurrent && activePageUrl != null) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                useController = false
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                player = shortsPlayer
+                            }
                         },
+                        update = { it.player = shortsPlayer },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                if (isCurrent && isPaused) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x88000000)),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center,
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Paused",
+                            tint = Color.White,
+                            modifier = Modifier.size(44.dp),
+                        )
+                    }
+                }
+
+                // Bottom scrim (cheap gradient, zero blur)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color(0xCC000000))
+                            )
+                        ),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .padding(
+                            start = 16.dp,
+                            end = 12.dp,
+                            bottom = 18.dp,
+                        ),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable {
+                                item.channelId?.let { onChannelClick(it, item.channelName) }
+                            },
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = item.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = item.channelName.firstOrNull()?.uppercaseChar()?.toString() ?: "V",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                text = item.channelName.ifBlank { "Creator" },
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.height(8.dp))
                         Text(
-                            text = item.channelName.ifBlank { "Creator" },
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            text = item.title,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = Color.White,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
 
-                Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(12.dp))
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    ShortActionPill(
-                        icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                        label = if (isPaused) "Play" else "Pause",
-                        onClick = {
-                            isPaused = !isPaused
-                            shortsPlayer.playWhenReady = !isPaused
-                        },
-                    )
-                    ShortActionPill(
-                        icon = Icons.Rounded.ThumbUp,
-                        label = "Watch",
-                        onClick = { onOpenFullPlayer(item) },
-                    )
-                    ShortActionPill(
-                        icon = Icons.Rounded.Comment,
-                        label = "Comments",
-                        onClick = { onOpenFullPlayer(item) },
-                    )
-                    ShortActionPill(
-                        icon = Icons.Rounded.OpenInFull,
-                        label = "Full",
-                        onClick = { onOpenFullPlayer(item) },
-                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        ShortActionPill(
+                            icon = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            label = if (isPaused) "Play" else "Pause",
+                            onClick = {
+                                isPaused = !isPaused
+                                shortsPlayer.playWhenReady = !isPaused
+                            },
+                        )
+                        ShortActionPill(
+                            icon = Icons.Rounded.ThumbUp,
+                            label = "Watch",
+                            onClick = {
+                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                                onOpenFullPlayer(item)
+                            },
+                        )
+                        ShortActionPill(
+                            icon = Icons.Rounded.Comment,
+                            label = "Comments",
+                            onClick = {
+                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                                onOpenFullPlayer(item)
+                            },
+                        )
+                        ShortActionPill(
+                            icon = Icons.Rounded.OpenInFull,
+                            label = "Full",
+                            onClick = {
+                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                                onOpenFullPlayer(item)
+                            },
+                        )
+                    }
                 }
             }
+        }
+
+        // Small expressive Back button on top-left
+        ShortsBackButton(
+            onClick = {
+                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
+                onBack()
+            },
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(14.dp),
+        )
+    }
+}
+
+@Composable
+private fun ShortsBackButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0x88141418),
+        modifier = modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = "Back",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

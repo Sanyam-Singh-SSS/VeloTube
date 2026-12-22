@@ -187,6 +187,42 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Preferred video codec",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        app.velotube.android.data.VideoCodec.entries.forEach { codec ->
+                            val selected = settings.preferredCodec == codec
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        preferencesStore.update { it.copy(preferredCodec = codec) }
+                                    },
+                            ) {
+                                Text(
+                                    text = codec.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(6.dp))
                     SettingsToggle(
                         title = "Background audio playback",

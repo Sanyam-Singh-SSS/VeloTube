@@ -3,12 +3,18 @@ package app.velotube.android.ui.screens
 import android.content.Intent
 import android.view.ViewGroup
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +26,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -31,9 +39,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -60,6 +70,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,13 +78,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
@@ -91,6 +105,7 @@ import app.velotube.android.ui.components.ExpressiveLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
@@ -120,6 +135,27 @@ fun WatchScreen(
     var isLiked by remember(videoId) { mutableStateOf(false) }
     var isSubscribed by remember(videoId) { mutableStateOf(false) }
 
+    // Portrait center-stage mode (slide down hides comments & Up Next, plays centered like YouTube/MeeTube)
+    var centerStageMode by remember(videoId) { mutableStateOf(false) }
+
+    // Live vertical drag offset for smooth springy minimize/center-stage gestures
+    var rawDragY by remember { mutableFloatStateOf(0f) }
+    val dragOffsetY by animateFloatAsState(
+        targetValue = rawDragY,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "watch_drag_y",
+    )
+    val sheetScale by animateFloatAsState(
+        targetValue = (1f - (dragOffsetY / 2400f)).coerceIn(0.88f, 1f),
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "watch_scale",
+    )
+    val sheetCorner by animateDpAsState(
+        targetValue = if (dragOffsetY > 12f) 28.dp else 0.dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "watch_corner",
+    )
+
     LaunchedEffect(videoId) {
         if (nowPlaying.videoId == videoId && detail != null) return@LaunchedEffect
         isLoading = true
@@ -131,7 +167,7 @@ fun WatchScreen(
                 isSubscribed = d.isSubscribed
                 val url = d.defaultStreamUrl
                 if (url != null) {
-                    val label = d.qualities.firstOrNull { it.url == url }?.label ?: "Auto"
+                    val label = d.qualities.firstOrNull { it.url == url }?.label ?: "720p"
                     playback.bindVideo(d, url, label)
                     playback.setThumbnail(fallbackCard?.thumbnailUrl)
                 } else {
@@ -144,7 +180,6 @@ fun WatchScreen(
         isLoading = false
     }
 
-    // Auto-hide controls after 3.5s while playing
     LaunchedEffect(controlsVisible, nowPlaying.isPlaying) {
         if (controlsVisible && nowPlaying.isPlaying) {
             delay(3500)
@@ -152,7 +187,6 @@ fun WatchScreen(
         }
     }
 
-    // Clear SponsorBlock toast after 2.6s
     LaunchedEffect(nowPlaying.lastSkippedLabel) {
         if (nowPlaying.lastSkippedLabel != null) {
             delay(2600)
@@ -181,18 +215,59 @@ fun WatchScreen(
         return
     }
 
+    val containerBg = if (centerStageMode) Color.Black else MaterialTheme.colorScheme.background
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .offset { IntOffset(0, dragOffsetY.roundToInt()) }
+            .scale(sheetScale)
+            .clip(RoundedCornerShape(sheetCorner))
+            .background(containerBg)
             .statusBarsPadding(),
     ) {
-        // 16:9 Player area
-        Box(
-            modifier = Modifier
+        // Player Box (16:9 normally; fills & centers screen when in Portrait Center Stage Mode)
+        val playerModifier = if (centerStageMode) {
+            Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        } else {
+            Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
+        }
+
+        Box(
+            modifier = playerModifier
                 .background(Color.Black)
+                .pointerInput(centerStageMode) {
+                    detectVerticalDragGestures(
+                        onDragEnd = {
+                            when {
+                                // Big downward drag -> smoothly minimize to pill
+                                rawDragY > 260f -> {
+                                    rawDragY = 0f
+                                    onMinimize()
+                                }
+                                // Medium downward drag in normal mode -> enter portrait center-stage mode
+                                !centerStageMode && rawDragY > 95f -> {
+                                    rawDragY = 0f
+                                    centerStageMode = true
+                                }
+                                // Upward drag in center-stage mode -> restore comments & Up Next
+                                centerStageMode && rawDragY < -80f -> {
+                                    rawDragY = 0f
+                                    centerStageMode = false
+                                }
+                                else -> rawDragY = 0f
+                            }
+                        },
+                        onDragCancel = { rawDragY = 0f },
+                        onVerticalDrag = { _, dragAmount ->
+                            rawDragY = (rawDragY + dragAmount).coerceIn(-120f, 520f)
+                        },
+                    )
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -211,7 +286,9 @@ fun WatchScreen(
                     }
                 },
                 update = { it.player = playback.player },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .align(Alignment.Center),
             )
 
             if (nowPlaying.isBuffering || isLoading) {
@@ -274,7 +351,15 @@ fun WatchScreen(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(onClick = { centerStageMode = !centerStageMode }) {
+                            Icon(
+                                imageVector = if (centerStageMode) Icons.Rounded.CloseFullscreen
+                                else Icons.Rounded.OpenInFull,
+                                contentDescription = if (centerStageMode) "Show comments & queue" else "Center video",
+                                tint = Color.White,
+                            )
+                        }
                         IconButton(onClick = onEnterPip) {
                             Icon(Icons.Rounded.PictureInPictureAlt, "PiP", tint = Color.White)
                         }
@@ -383,307 +468,344 @@ fun WatchScreen(
             }
         }
 
-        // Scrollable Details, Chapters, Comments CTA & Up Next
-        when {
-            isLoading && detail == null -> {
-                ExpressiveLoader(
-                    modifier = Modifier.fillMaxSize(),
-                    message = "Fetching streams from SmartTube...",
-                )
-            }
-
-            errorMsg != null && detail == null -> {
-                Box(
+        // Smooth transition between Center Stage compact bar and Full Comments/Up-Next sheet
+        AnimatedContent(
+            targetState = centerStageMode,
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            modifier = if (centerStageMode) Modifier.fillMaxWidth() else Modifier.weight(1f),
+            label = "watch_lower_content",
+        ) { centered ->
+            if (centered) {
+                // Minimal YouTube/MeeTube-style bottom bar with zero comments/Up Next clutter
+                val d = detail
+                Row(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = errorMsg.orEmpty(),
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = d?.title ?: nowPlaying.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = d?.author ?: nowPlaying.channelName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFB8B8C2),
+                            maxLines = 1,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = { centerStageMode = false },
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text("Details")
+                    }
                 }
-            }
-
-            else -> {
-                val d = detail ?: return
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    // Title & stats
-                    item {
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                            Text(
-                                text = d.title,
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                maxLines = if (descriptionExpanded) 10 else 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.clickable { descriptionExpanded = !descriptionExpanded },
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            val stats = listOfNotNull(d.viewCount, d.publishedDate).joinToString(" • ")
-                            if (stats.isNotBlank()) {
-                                Text(
-                                    text = stats,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
+            } else {
+                // Normal Details, Chapters, Comments & Up Next
+                when {
+                    isLoading && detail == null -> {
+                        ExpressiveLoader(
+                            modifier = Modifier.fillMaxSize(),
+                            message = "Fetching streams from SmartTube...",
+                        )
                     }
 
-                    // Channel + Subscribe row
-                    item {
-                        Row(
+                    errorMsg != null && detail == null -> {
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.secondaryContainer)
-                                    .clickable {
-                                        d.channelId?.let { onChannelClick(it, d.author) }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (!d.authorAvatarUrl.isNullOrBlank()) {
-                                    AsyncImage(
-                                        model = d.authorAvatarUrl,
-                                        contentDescription = d.author,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                } else {
-                                    Text(
-                                        text = d.author.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
-                            ) {
-                                Text(
-                                    text = d.author.ifBlank { "Channel" },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                d.subscriberCount?.takeIf { it.isNotBlank() }?.let {
-                                    Text(
-                                        text = it,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            if (isSubscribed) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        isSubscribed = false
-                                        d.channelId?.let { cid ->
-                                            scope.launch { repository.setSubscribe(cid, false) }
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(18.dp),
-                                ) { Text("Subscribed") }
-                            } else {
-                                Button(
-                                    onClick = {
-                                        isSubscribed = true
-                                        d.channelId?.let { cid ->
-                                            scope.launch { repository.setSubscribe(cid, true) }
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(18.dp),
-                                ) { Text("Subscribe") }
-                            }
+                            Text(
+                                text = errorMsg.orEmpty(),
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
                         }
                     }
 
-                    // Expressive Action Pills Row
-                    item {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    else -> {
+                        val d = detail ?: return@AnimatedContent
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             item {
-                                ActionPill(
-                                    icon = Icons.Rounded.ThumbUp,
-                                    label = d.likeCount ?: "Like",
-                                    highlighted = isLiked,
-                                    onClick = {
-                                        val prev = isLiked
-                                        isLiked = !prev
-                                        scope.launch { repository.setLike(d.videoId, true, prev) }
-                                    },
-                                )
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Text(
+                                        text = d.title,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = if (descriptionExpanded) 10 else 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.clickable { descriptionExpanded = !descriptionExpanded },
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    val stats = listOfNotNull(d.viewCount, d.publishedDate).joinToString(" • ")
+                                    if (stats.isNotBlank()) {
+                                        Text(
+                                            text = stats,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.ThumbDown,
-                                    label = d.dislikeCount ?: "Dislike",
-                                    onClick = {
-                                        isLiked = false
-                                        scope.launch { repository.setLike(d.videoId, false, false) }
-                                    },
-                                )
-                            }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.Comment,
-                                    label = "Comments",
-                                    onClick = { showCommentsSheet = true },
-                                )
-                            }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.Speed,
-                                    label = "${nowPlaying.speed}x",
-                                    onClick = { showSpeedSheet = true },
-                                )
-                            }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.Tune,
-                                    label = nowPlaying.activeQualityLabel,
-                                    onClick = { showQualitySheet = true },
-                                )
-                            }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.PictureInPictureAlt,
-                                    label = "PiP",
-                                    onClick = onEnterPip,
-                                )
-                            }
-                            item {
-                                ActionPill(
-                                    icon = Icons.Rounded.Share,
-                                    label = "Share",
-                                    onClick = {
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, "https://youtu.be/${d.videoId}")
-                                        }
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share video"))
-                                    },
-                                )
-                            }
-                        }
-                    }
 
-                    // Chapters Row
-                    if (d.chapters.isNotEmpty()) {
-                        item {
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(d.chapters) { ch ->
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        modifier = Modifier.clickable { playback.seekTo(ch.startMs) },
+                            item {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(42.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.secondaryContainer)
+                                            .clickable {
+                                                d.channelId?.let { onChannelClick(it, d.author) }
+                                            },
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                            Text(
-                                                text = formatDuration(ch.startMs),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
+                                        if (!d.authorAvatarUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = d.authorAvatarUrl,
+                                                contentDescription = d.author,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
                                             )
+                                        } else {
                                             Text(
-                                                text = ch.title,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                maxLines = 1,
+                                                text = d.author.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                    ) {
+                                        Text(
+                                            text = d.author.ifBlank { "Channel" },
+                                            style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        d.subscriberCount?.takeIf { it.isNotBlank() }?.let {
+                                            Text(
+                                                text = it,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    if (isSubscribed) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                isSubscribed = false
+                                                d.channelId?.let { cid ->
+                                                    scope.launch { repository.setSubscribe(cid, false) }
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(18.dp),
+                                        ) { Text("Subscribed") }
+                                    } else {
+                                        Button(
+                                            onClick = {
+                                                isSubscribed = true
+                                                d.channelId?.let { cid ->
+                                                    scope.launch { repository.setSubscribe(cid, true) }
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(18.dp),
+                                        ) { Text("Subscribe") }
+                                    }
+                                }
+                            }
+
+                            item {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.ThumbUp,
+                                            label = d.likeCount ?: "Like",
+                                            highlighted = isLiked,
+                                            onClick = {
+                                                val prev = isLiked
+                                                isLiked = !prev
+                                                scope.launch { repository.setLike(d.videoId, true, prev) }
+                                            },
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.ThumbDown,
+                                            label = d.dislikeCount ?: "Dislike",
+                                            onClick = {
+                                                isLiked = false
+                                                scope.launch { repository.setLike(d.videoId, false, false) }
+                                            },
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.AutoMirrored.Rounded.Comment,
+                                            label = "Comments",
+                                            onClick = { showCommentsSheet = true },
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.Speed,
+                                            label = "${nowPlaying.speed}x",
+                                            onClick = { showSpeedSheet = true },
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.Tune,
+                                            label = nowPlaying.activeQualityLabel,
+                                            onClick = { showQualitySheet = true },
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.PictureInPictureAlt,
+                                            label = "PiP",
+                                            onClick = onEnterPip,
+                                        )
+                                    }
+                                    item {
+                                        ActionPill(
+                                            icon = Icons.Rounded.Share,
+                                            label = "Share",
+                                            onClick = {
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, "https://youtu.be/${d.videoId}")
+                                                }
+                                                context.startActivity(Intent.createChooser(shareIntent, "Share video"))
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (d.chapters.isNotEmpty()) {
+                                item {
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(d.chapters) { ch ->
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                modifier = Modifier.clickable { playback.seekTo(ch.startMs) },
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                    Text(
+                                                        text = formatDuration(ch.startMs),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                    Text(
+                                                        text = ch.title,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (descriptionExpanded && d.description.isNotBlank()) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp),
+                                    ) {
+                                        Text(
+                                            text = d.description,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (!d.commentsKey.isNullOrBlank()) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp)
+                                            .clickable { showCommentsSheet = true },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(
+                                                Icons.AutoMirrored.Rounded.Comment,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                text = "Comments & replies",
+                                                style = MaterialTheme.typography.titleMedium,
+                                            )
+                                            Spacer(Modifier.weight(1f))
+                                            Text(
+                                                text = "Open",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
                                             )
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    // Expandable Description
-                    if (descriptionExpanded && d.description.isNotBlank()) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
-                            ) {
-                                Text(
-                                    text = d.description,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(14.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    // Comments preview card
-                    if (!d.commentsKey.isNullOrBlank()) {
-                        item {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp)
-                                    .clickable { showCommentsSheet = true },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Comment,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Spacer(Modifier.width(10.dp))
+                            if (d.suggestions.isNotEmpty()) {
+                                item {
                                     Text(
-                                        text = "Comments & replies",
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                    Spacer(Modifier.weight(1f))
-                                    Text(
-                                        text = "Open",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        text = "Up next",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                                     )
                                 }
+                                itemsIndexed(d.suggestions, key = { i, v -> "sug-${v.id}-$i" }) { _, sug ->
+                                    CompactVideoRow(video = sug, onClick = { onVideoClick(sug) })
+                                }
                             }
-                        }
-                    }
-
-                    if (d.suggestions.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "Up next",
-                                style = MaterialTheme.typography.titleLarge,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            )
-                        }
-                        itemsIndexed(d.suggestions, key = { i, v -> "sug-${v.id}-$i" }) { _, sug ->
-                            CompactVideoRow(video = sug, onClick = { onVideoClick(sug) })
                         }
                     }
                 }
@@ -691,7 +813,6 @@ fun WatchScreen(
         }
     }
 
-    // Comments Bottom Sheet (with nested replies)
     if (showCommentsSheet) {
         val cKey = detail?.commentsKey
         ModalBottomSheet(
@@ -707,7 +828,6 @@ fun WatchScreen(
         }
     }
 
-    // Quality Sheet
     if (showQualitySheet) {
         ModalBottomSheet(
             onDismissRequest = { showQualitySheet = false },
@@ -742,7 +862,6 @@ fun WatchScreen(
         }
     }
 
-    // Speed Sheet
     if (showSpeedSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSpeedSheet = false },

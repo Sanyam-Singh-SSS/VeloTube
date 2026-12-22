@@ -284,31 +284,59 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             metadata?.dislikeCount?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
+        val preferredCodec = settings.preferredCodec
+        val preferredHeight = settings.preferredQualityHeight
+
+        fun String.matchesCodec(codec: VideoCodec): Boolean {
+            val lower = this.lowercase()
+            return when (codec) {
+                VideoCodec.H264 -> lower.contains("avc") || lower.contains("mp4")
+                VideoCodec.VP9 -> lower.contains("vp9") || lower.contains("vp09")
+                VideoCodec.AV1 -> lower.contains("av01") || lower.contains("av1")
+                VideoCodec.AUTO -> true
+            }
+        }
+
         val qualities = buildList {
             formatInfo?.urlFormats?.forEach { fmt ->
                 val url = fmt.url ?: return@forEach
                 val h = fmt.height
-                val label = fmt.qualityLabel?.takeIf { it.isNotBlank() }
+                val mime = fmt.mimeType.orEmpty()
+                val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() }
                     ?: if (h > 0) "${h}p" else (fmt.quality ?: "Auto")
+                val codecTag = when {
+                    mime.contains("avc", ignoreCase = true) -> "H.264"
+                    mime.contains("vp9", ignoreCase = true) || mime.contains("vp09", ignoreCase = true) -> "VP9"
+                    mime.contains("av01", ignoreCase = true) -> "AV1"
+                    else -> ""
+                }
+                val label = if (codecTag.isNotEmpty() && !baseLabel.contains(codecTag, ignoreCase = true)) {
+                    "$baseLabel · $codecTag"
+                } else baseLabel
                 add(
                     StreamQualityOption(
                         label = label,
                         height = if (h > 0) h else 360,
                         url = url,
-                        mimeType = fmt.mimeType.orEmpty(),
+                        mimeType = mime,
                         isDash = false,
                     )
                 )
             }
-        }.distinctBy { it.label }.sortedByDescending { it.height }
+        }.distinctBy { it.label }.sortedWith(
+            compareByDescending<StreamQualityOption> { it.mimeType.matchesCodec(preferredCodec) }
+                .thenByDescending { it.height }
+        )
 
         val hlsUrl = formatInfo?.hlsManifestUrl?.takeIf { it.isNotBlank() }
         val dashUrl = formatInfo?.dashManifestUrl?.takeIf { it.isNotBlank() }
         val hasMpdStream = formatInfo?.containsDashFormats() == true
 
-        val preferredHeight = settings.preferredQualityHeight
-        val bestProgressive = qualities.firstOrNull { it.height <= preferredHeight }?.url
-            ?: qualities.firstOrNull()?.url
+        val codecMatches = qualities.filter { it.mimeType.matchesCodec(preferredCodec) }
+        val pool = codecMatches.ifEmpty { qualities }
+        val bestProgressive = pool.firstOrNull { it.height == preferredHeight }?.url
+            ?: pool.firstOrNull { it.height <= preferredHeight }?.url
+            ?: pool.firstOrNull()?.url
 
         val suggestions = metadata?.suggestions
             ?.flatMap { it.mediaItems.orEmpty() }
@@ -359,12 +387,26 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
     suspend fun getQuickStreamUrl(videoId: String): String? = withContext(Dispatchers.IO) {
         runCatching {
             val info = service.mediaItemService.getFormatInfo(videoId) ?: return@runCatching null
-            val preferred = preferencesStore.state.value.preferredQualityHeight
-            val urlFmt = info.urlFormats
+            val settings = preferencesStore.state.value
+            val preferred = settings.preferredQualityHeight
+            val codec = settings.preferredCodec
+            val allFormats = info.urlFormats
                 ?.filter { !it.url.isNullOrBlank() }
                 ?.sortedByDescending { it.height }
-            val chosen = urlFmt?.firstOrNull { it.height <= preferred }?.url
-                ?: urlFmt?.firstOrNull()?.url
+                .orEmpty()
+            val codecFiltered = allFormats.filter { fmt ->
+                val m = fmt.mimeType.orEmpty().lowercase()
+                when (codec) {
+                    VideoCodec.H264 -> m.contains("avc") || m.contains("mp4")
+                    VideoCodec.VP9 -> m.contains("vp9") || m.contains("vp09")
+                    VideoCodec.AV1 -> m.contains("av01") || m.contains("av1")
+                    VideoCodec.AUTO -> true
+                }
+            }
+            val pool = codecFiltered.ifEmpty { allFormats }
+            val chosen = pool.firstOrNull { it.height == preferred }?.url
+                ?: pool.firstOrNull { it.height <= preferred }?.url
+                ?: pool.firstOrNull()?.url
             chosen ?: info.hlsManifestUrl?.takeIf { it.isNotBlank() }
                 ?: info.dashManifestUrl?.takeIf { it.isNotBlank() }
         }.getOrNull()

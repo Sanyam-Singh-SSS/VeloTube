@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -478,6 +481,34 @@ fun ExpressiveFloatingNavBar(
     onSelect: (VeloTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val selectedIndex = tabs.indexOf(selectedTab).coerceAtLeast(0)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+
+    // Track exact horizontal bounds of each tab so the sliding capsule hugs & glides seamlessly
+    val tabOffsets = remember(tabs.size) { androidx.compose.runtime.mutableStateListOf<Float>().apply { repeat(tabs.size) { add(0f) } } }
+    val tabWidths = remember(tabs.size) { androidx.compose.runtime.mutableStateListOf<Float>().apply { repeat(tabs.size) { add(0f) } } }
+
+    val targetOffsetPx = tabOffsets.getOrElse(selectedIndex) { 0f }
+    val targetWidthPx = tabWidths.getOrElse(selectedIndex) { 0f }
+
+    // Juicy Material 3 Expressive spring physics: snappy overshoot & smooth settle
+    val indicatorOffsetX by animateDpAsState(
+        targetValue = with(density) { targetOffsetPx.toDp() },
+        animationSpec = spring(
+            dampingRatio = 0.62f,
+            stiffness = 420f,
+        ),
+        label = "nav_indicator_x",
+    )
+    val indicatorWidth by animateDpAsState(
+        targetValue = with(density) { targetWidthPx.toDp() },
+        animationSpec = spring(
+            dampingRatio = 0.66f,
+            stiffness = 380f,
+        ),
+        label = "nav_indicator_w",
+    )
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -491,59 +522,88 @@ fun ExpressiveFloatingNavBar(
             tonalElevation = 6.dp,
             shadowElevation = 4.dp,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                tabs.forEach { tab ->
-                    val isSelected = tab == selectedTab
-                    val pillColor by animateColorAsState(
-                        targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                        else Color.Transparent,
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        label = "nav_pill",
-                    )
-                    val contentColor by animateColorAsState(
-                        targetValue = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        label = "nav_content",
-                    )
-                    val corner by animateDpAsState(
-                        targetValue = if (isSelected) 24.dp else 18.dp,
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                        label = "nav_corner",
-                    )
-                    val scale by animateFloatAsState(
-                        targetValue = if (isSelected) 1.03f else 1f,
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                        label = "nav_scale",
-                    )
-
-                    Row(
+            Box(modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)) {
+                // Sliding Expressive capsule indicator behind tabs
+                if (targetWidthPx > 0f) {
+                    Box(
                         modifier = Modifier
-                            .scale(scale)
-                            .clip(RoundedCornerShape(corner))
-                            .background(pillColor)
-                            .clickable { onSelect(tab) }
-                            .padding(horizontal = if (isSelected) 18.dp else 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = contentColor,
-                            modifier = Modifier.size(22.dp),
+                            .offset(x = indicatorOffsetX)
+                            .width(indicatorWidth)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    tabs.forEachIndexed { index, tab ->
+                        val isSelected = index == selectedIndex
+                        val contentColor by animateColorAsState(
+                            targetValue = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                            label = "nav_content_$index",
                         )
-                        if (isSelected) {
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = contentColor,
-                                maxLines = 1,
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (isSelected) 1.12f else 0.96f,
+                            animationSpec = spring(
+                                dampingRatio = 0.50f,
+                                stiffness = 500f,
+                            ),
+                            label = "nav_icon_scale_$index",
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .height(44.dp)
+                                .onPlaced { coords ->
+                                    val x = coords.positionInParent().x
+                                    val w = coords.size.width.toFloat()
+                                    if (index < tabOffsets.size) tabOffsets[index] = x
+                                    if (index < tabWidths.size) tabWidths[index] = w
+                                }
+                                .clip(RoundedCornerShape(24.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { onSelect(tab) }
+                                .padding(horizontal = if (isSelected) 18.dp else 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = contentColor,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .scale(iconScale),
                             )
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = isSelected,
+                                enter = androidx.compose.animation.fadeIn(
+                                    spring(stiffness = Spring.StiffnessMedium)
+                                ) + androidx.compose.animation.expandHorizontally(
+                                    spring(dampingRatio = 0.7f, stiffness = 420f)
+                                ),
+                                exit = androidx.compose.animation.fadeOut(
+                                    spring(stiffness = Spring.StiffnessHigh)
+                                ) + androidx.compose.animation.shrinkHorizontally(
+                                    spring(stiffness = Spring.StiffnessMedium)
+                                ),
+                            ) {
+                                Row {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = tab.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = contentColor,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -56,6 +56,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun HomeScreen(
     repository: YouTubeRepository,
+    cache: app.velotube.android.data.AppStateCache,
     accountAvatarUrl: String?,
     isSignedIn: Boolean,
     refreshKey: Int,
@@ -66,17 +67,25 @@ fun HomeScreen(
     bottomPadding: PaddingValues,
 ) {
     val scope = rememberCoroutineScope()
-    var selectedCategory by remember { mutableStateOf(HomeCategory.HOME) }
-    var sections by remember { mutableStateOf<List<FeedSection>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    val selectedCategory = cache.selectedHomeCategory
+    val sections = cache.homeSections[selectedCategory].orEmpty()
+    var isLoading by remember { mutableStateOf(sections.isEmpty()) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     suspend fun fetchFeed(category: HomeCategory, refresh: Boolean = false) {
+        if (!refresh && !cache.homeSections[category].isNullOrEmpty()) {
+            isLoading = false
+            return
+        }
         if (refresh) isRefreshing = true else isLoading = true
         errorMessage = null
         runCatching { repository.loadHome(category) }
-            .onSuccess { sections = it }
+            .onSuccess { loaded ->
+                if (loaded.isNotEmpty()) {
+                    cache.homeSections[category] = loaded
+                }
+            }
             .onFailure { errorMessage = it.message ?: "Unable to load feed. Check your connection." }
         isLoading = false
         isRefreshing = false
@@ -142,7 +151,7 @@ fun HomeScreen(
 
         ExpressiveCategoryBar(
             selected = selectedCategory,
-            onSelect = { selectedCategory = it },
+            onSelect = { cache.selectedHomeCategory = it },
         )
 
         PullToRefreshBox(
