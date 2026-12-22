@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
                     isInPipMode = isInPipMode,
                     initialVideoId = initialVideoId,
                     onEnterPip = { enterPipIfPossible() },
+                    onFullscreenChange = { full -> applyFullscreen(full) },
                 )
             }
         }
@@ -83,6 +84,22 @@ class MainActivity : ComponentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipMode = isInPictureInPictureMode
+    }
+
+    private fun applyFullscreen(full: Boolean) {
+        requestedOrientation = if (full) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        if (full) {
+            controller.systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     private fun enterPipIfPossible() {

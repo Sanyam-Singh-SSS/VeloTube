@@ -324,14 +324,20 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             ?.firstOrNull()
             ?.url
 
-        // Extract ALL adaptive DASH video formats (480p, 720p, 1080p, 1440p, 4K — H.264 / VP9 / AV1)
+        fun parseHeight(fmtHeight: Int, qualityLabel: String?): Int {
+            if (fmtHeight > 0) return fmtHeight
+            val match = Regex("(\\d{3,4})p").find(qualityLabel.orEmpty())
+            return match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        }
+
+        // Extract ALL adaptive DASH video formats (144p–4K — H.264 / VP9 / AV1)
         val adaptiveQualities = buildList {
             if (!bestAudioUrl.isNullOrBlank()) {
                 formatInfo?.adaptiveFormats?.forEach { fmt ->
                     val url = fmt.url ?: return@forEach
                     val mime = fmt.mimeType.orEmpty()
                     if (!mime.startsWith("video/", ignoreCase = true)) return@forEach
-                    val h = fmt.height
+                    val h = parseHeight(fmt.height, fmt.qualityLabel)
                     if (h <= 0) return@forEach
                     val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() } ?: "${h}p"
                     val codecTag = when {
@@ -361,15 +367,14 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
         val progressiveQualities = buildList {
             formatInfo?.urlFormats?.forEach { fmt ->
                 val url = fmt.url ?: return@forEach
-                val h = fmt.height
+                val h = parseHeight(fmt.height, fmt.qualityLabel).takeIf { it > 0 } ?: 360
                 val mime = fmt.mimeType.orEmpty()
-                val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() }
-                    ?: if (h > 0) "${h}p" else (fmt.quality ?: "360p")
+                val baseLabel = fmt.qualityLabel?.takeIf { it.isNotBlank() } ?: "${h}p"
                 val label = "$baseLabel · MP4"
                 add(
                     StreamQualityOption(
                         label = label,
-                        height = if (h > 0) h else 360,
+                        height = h,
                         url = url,
                         audioUrl = null,
                         mimeType = mime,
@@ -378,6 +383,14 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
                 )
             }
         }
+
+        // Capture SmartTube MPD manifest XML if adaptiveFormats are present (MeeTube-style DASH fallback)
+        val mpdXml: String? = if (formatInfo?.containsDashFormats() == true) {
+            runCatching {
+                formatInfo.createMpdStream()?.bufferedReader()?.use { it.readText() }
+                    ?.takeIf { it.contains("<MPD") }
+            }.getOrNull()
+        } else null
 
         val qualities = (adaptiveQualities + progressiveQualities)
             .distinctBy { it.label }
@@ -388,7 +401,7 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
 
         val hlsUrl = formatInfo?.hlsManifestUrl?.takeIf { it.isNotBlank() }
         val dashUrl = formatInfo?.dashManifestUrl?.takeIf { it.isNotBlank() }
-        val hasMpdStream = formatInfo?.containsDashFormats() == true
+        val hasMpdStream = mpdXml != null || formatInfo?.containsDashFormats() == true
 
         val codecMatches = qualities.filter { it.mimeType.matchesCodec(preferredCodec) }
         val pool = codecMatches.ifEmpty { qualities }
@@ -409,6 +422,27 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
                 thumbnailUrl = it.cardImageUrl,
             )
         }.orEmpty()
+
+        // Pre-fetch the top comment quietly for Watch screen preview (without opening comments)
+        val firstComment: CommentData? = metadata?.commentsKey?.takeIf { it.isNotBlank() }?.let { cKey ->
+            runCatching {
+                service.commentsService.getCommentsObserve(cKey).blockingFirst()
+                    ?.comments?.firstOrNull { !it.isEmpty }
+                    ?.let { c ->
+                        CommentData(
+                            id = c.id ?: "top-0",
+                            authorName = c.authorName.orEmpty().ifBlank { "User" },
+                            authorPhoto = c.authorPhoto,
+                            message = c.message.orEmpty(),
+                            publishedDate = c.publishedDate,
+                            likeCount = c.likeCount,
+                            replyCount = c.replyCount,
+                            isLiked = c.isLiked,
+                            nestedCommentsKey = c.nestedCommentsKey,
+                        )
+                    }
+            }.getOrNull()
+        }
 
         VideoDetail(
             videoId = videoId,
@@ -439,6 +473,8 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
             qualities = qualities,
             defaultStreamUrl = chosenOption?.url ?: hlsUrl ?: dashUrl,
             defaultAudioUrl = chosenOption?.audioUrl,
+            mpdXml = mpdXml,
+            firstComment = firstComment,
             nextVideo = metadata?.nextVideo?.let { runCatching { it.toVideoCard() }.getOrNull() },
         )
     }
@@ -531,6 +567,12 @@ class YouTubeRepository(private val preferencesStore: PreferencesStore) {
     // --- Account & SmartTube Device-Code Sign-In ---
 
     fun isSignedIn(): Boolean = runCatching { service.signInService.isSigned }.getOrDefault(false)
+
+    fun addOnAccountChangeListener(onChange: () -> Unit) {
+        runCatching {
+            service.signInService.addOnAccountChange { onChange() }
+        }
+    }
 
     fun getAccounts(): List<AccountInfo> = runCatching {
         val selected = service.signInService.selectedAccount

@@ -76,6 +76,8 @@ data class VideoDetail(
     val qualities: List<StreamQualityOption>,
     val defaultStreamUrl: String?,
     val defaultAudioUrl: String? = null,
+    val mpdXml: String? = null,
+    val firstComment: CommentData? = null,
     val nextVideo: VideoCard?,
 )
 

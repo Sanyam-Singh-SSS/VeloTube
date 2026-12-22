@@ -2,10 +2,6 @@ package app.velotube.android.ui.screens
 
 import android.content.Intent
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -25,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -34,12 +29,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
@@ -54,7 +52,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -63,7 +60,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -76,42 +72,42 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import app.velotube.android.data.AppStateCache
-import app.velotube.android.data.CommentData
 import app.velotube.android.data.NowPlayingState
 import app.velotube.android.data.PlaybackStateHolder
 import app.velotube.android.data.VideoCard
 import app.velotube.android.data.VideoDetail
 import app.velotube.android.data.YouTubeRepository
 import app.velotube.android.data.formatDuration
+import app.velotube.android.ui.components.CommentsSheetContent
 import app.velotube.android.ui.components.CompactVideoRow
 import app.velotube.android.ui.components.ExpressiveLoader
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 /**
- * Watch UI overlay — does NOT own a PlayerView!
- * The SINGLE persistent PlayerView lives at the root of VeloTubeRoot so minimizing,
- * switching center-stage, rotating, or picking a new video NEVER detaches the Surface
- * or triggers MediaCodec.setOutputSurface() on OMX.qcom.
+ * Watch UI overlay — rendered in 1:1 lockstep with the persistent root PlayerView!
+ * Translation/scale/corners are controlled by VeloTubeRoot so the video NEVER freezes at the top
+ * during minimize animations.
  *
  * Gestures:
- *  - Swipe down ON the video area -> smoothly minimizes to miniplayer pill
- *  - Swipe down BELOW the video (on the lower UI area) -> enters Portrait Center-Stage Mode
- *  - Swipe up (or tap Details) in Center-Stage Mode -> restores comments & Up Next
+ *  - Swipe down ON video area  -> minimizes to miniplayer pill
+ *  - Swipe UP   ON video area  -> enters Landscape Fullscreen
+ *  - Swipe down BELOW video    -> enters Portrait Center-Stage Mode (via NestedScrollConnection!)
+ *  - Bottom-right button       -> toggles Landscape Fullscreen
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,7 +119,10 @@ fun WatchOverlay(
     playback: PlaybackStateHolder,
     nowPlaying: NowPlayingState,
     centerStageMode: Boolean,
+    isFullscreen: Boolean,
     onCenterStageChange: (Boolean) -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
+    onDragYChange: (Float) -> Unit,
     onMinimize: () -> Unit,
     onEnterPip: () -> Unit,
     onVideoClick: (VideoCard) -> Unit,
@@ -131,45 +130,46 @@ fun WatchOverlay(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var detail by remember(videoId) { mutableStateOf<VideoDetail?>(null) }
-    var isLoading by remember(videoId) { mutableStateOf(true) }
+    var detail by remember(videoId) { mutableStateOf(cache.videoDetails[videoId]) }
+    var isLoading by remember(videoId) { mutableStateOf(detail == null) }
     var errorMsg by remember(videoId) { mutableStateOf<String?>(null) }
     var controlsVisible by remember { mutableStateOf(true) }
     var descriptionExpanded by remember { mutableStateOf(false) }
     var showCommentsSheet by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
-    var isLiked by remember(videoId) { mutableStateOf(false) }
-    var isSubscribed by remember(videoId) { mutableStateOf(false) }
+    var isLiked by remember(videoId) { mutableStateOf((detail?.likeStatus ?: 0) == 1) }
+    var initialLiked by remember(videoId) { mutableStateOf((detail?.likeStatus ?: 0) == 1) }
+    var isSubscribed by remember(videoId) { mutableStateOf(detail?.isSubscribed == true) }
 
-    // Live drag offset on the VIDEO area -> minimizes to miniplayer pill
-    var rawMinimizeDragY by remember { mutableFloatStateOf(0f) }
-    val dragOffsetY by animateFloatAsState(
-        targetValue = rawMinimizeDragY,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
-        label = "watch_min_drag",
-    )
-    val sheetScale by animateFloatAsState(
-        targetValue = (1f - (dragOffsetY / 2400f)).coerceIn(0.88f, 1f),
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "watch_min_scale",
-    )
-    val sheetCorner by animateDpAsState(
-        targetValue = if (dragOffsetY > 12f) 28.dp else 0.dp,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "watch_min_corner",
-    )
-
+    // CRITICAL FIX: Never reload/restart if this video is already playing in PlaybackEngine!
     LaunchedEffect(videoId) {
-        if (nowPlaying.videoId == videoId && detail != null) return@LaunchedEffect
+        val alreadyPlayingThisVideo =
+            nowPlaying.videoId == videoId && playback.player?.currentMediaItem != null
+        val cached = cache.videoDetails[videoId]
+        if (cached != null) {
+            detail = cached
+            isLiked = cached.likeStatus == 1
+            initialLiked = cached.likeStatus == 1
+            isSubscribed = cached.isSubscribed
+            isLoading = false
+            if (alreadyPlayingThisVideo) return@LaunchedEffect
+        }
+
+        if (alreadyPlayingThisVideo) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+
         isLoading = true
         errorMsg = null
         runCatching { repository.loadVideoDetail(videoId) }
             .onSuccess { d ->
+                cache.videoDetails[videoId] = d
                 detail = d
                 isLiked = d.likeStatus == 1
+                initialLiked = d.likeStatus == 1
                 isSubscribed = d.isSubscribed
-                // Cache channel avatar so Home feed displays real channel logos!
                 if (!d.channelId.isNullOrBlank() && !d.authorAvatarUrl.isNullOrBlank()) {
                     cache.channelAvatars[d.channelId] = d.authorAvatarUrl
                 }
@@ -207,40 +207,99 @@ fun WatchOverlay(
         }
     }
 
-    val containerBg = if (centerStageMode) Color.Transparent else MaterialTheme.colorScheme.background
+    // Track drag directly inside player box and mirror to root so BOTH video & UI animate together!
+    var rawPlayerDragY by remember { mutableFloatStateOf(0f) }
+
+    val listState = rememberLazyListState()
+    var overscrollDownAccum by remember { mutableFloatStateOf(0f) }
+    val nestedScrollConnection = remember(centerStageMode, isFullscreen) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f &&
+                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                ) {
+                    overscrollDownAccum += available.y
+                    if (!centerStageMode && !isFullscreen && overscrollDownAccum > 120f) {
+                        overscrollDownAccum = 0f
+                        onCenterStageChange(true)
+                        return Offset(0f, available.y)
+                    }
+                } else if (available.y < 0f) {
+                    overscrollDownAccum = 0f
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f &&
+                    listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                ) {
+                    overscrollDownAccum += available.y
+                    if (!centerStageMode && !isFullscreen && overscrollDownAccum > 120f) {
+                        overscrollDownAccum = 0f
+                        onCenterStageChange(true)
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    val containerBg = if (centerStageMode || isFullscreen) Color.Transparent else MaterialTheme.colorScheme.background
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, dragOffsetY.roundToInt()) }
-            .scale(sheetScale)
-            .clip(RoundedCornerShape(sheetCorner))
             .background(Color.Transparent)
-            .statusBarsPadding(),
+            .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier),
     ) {
-        // Transparent touch/controls window sitting DIRECTLY over the persistent root PlayerView!
-        // Swiping down HERE minimizes to the miniplayer pill.
-        val playerTouchModifier = if (centerStageMode) {
+        val playerTouchModifier = if (centerStageMode || isFullscreen) {
             Modifier.fillMaxWidth().weight(1f)
         } else {
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
         }
 
+        // Video touch/controls area sitting directly over the persistent root PlayerView
         Box(
             modifier = playerTouchModifier
-                .pointerInput(centerStageMode) {
+                .pointerInput(centerStageMode, isFullscreen) {
                     detectVerticalDragGestures(
+                        onDragStart = { rawPlayerDragY = 0f },
                         onDragEnd = {
-                            if (rawMinimizeDragY > 150f) {
-                                rawMinimizeDragY = 0f
-                                onMinimize()
-                            } else {
-                                rawMinimizeDragY = 0f
+                            when {
+                                // Swipe UP on video -> Landscape Fullscreen!
+                                !isFullscreen && rawPlayerDragY < -95f -> {
+                                    rawPlayerDragY = 0f
+                                    onDragYChange(0f)
+                                    onFullscreenChange(true)
+                                }
+                                // Swipe DOWN in Fullscreen -> Exit Fullscreen back to portrait
+                                isFullscreen && rawPlayerDragY > 110f -> {
+                                    rawPlayerDragY = 0f
+                                    onDragYChange(0f)
+                                    onFullscreenChange(false)
+                                }
+                                // Swipe DOWN on video -> Minimize to miniplayer pill
+                                !isFullscreen && rawPlayerDragY > 140f -> {
+                                    rawPlayerDragY = 0f
+                                    onDragYChange(0f)
+                                    onMinimize()
+                                }
+                                else -> {
+                                    rawPlayerDragY = 0f
+                                    onDragYChange(0f)
+                                }
                             }
                         },
-                        onDragCancel = { rawMinimizeDragY = 0f },
+                        onDragCancel = {
+                            rawPlayerDragY = 0f
+                            onDragYChange(0f)
+                        },
                         onVerticalDrag = { _, dragAmount ->
-                            rawMinimizeDragY = (rawMinimizeDragY + dragAmount).coerceIn(0f, 520f)
+                            rawPlayerDragY = (rawPlayerDragY + dragAmount).coerceIn(-220f, 520f)
+                            if (!isFullscreen && rawPlayerDragY > 0f) {
+                                onDragYChange(rawPlayerDragY)
+                            }
                         },
                     )
                 }
@@ -280,7 +339,11 @@ fun WatchOverlay(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(onClick = onMinimize) {
+                        IconButton(
+                            onClick = {
+                                if (isFullscreen) onFullscreenChange(false) else onMinimize()
+                            },
+                        ) {
                             Icon(Icons.Rounded.KeyboardArrowDown, "Minimize", tint = Color.White)
                         }
                         Spacer(Modifier.weight(1f))
@@ -296,14 +359,16 @@ fun WatchOverlay(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
-                        Spacer(Modifier.width(4.dp))
-                        IconButton(onClick = { onCenterStageChange(!centerStageMode) }) {
-                            Icon(
-                                imageVector = if (centerStageMode) Icons.Rounded.CloseFullscreen
-                                else Icons.Rounded.OpenInFull,
-                                contentDescription = "Toggle center mode",
-                                tint = Color.White,
-                            )
+                        if (!isFullscreen) {
+                            Spacer(Modifier.width(4.dp))
+                            IconButton(onClick = { onCenterStageChange(!centerStageMode) }) {
+                                Icon(
+                                    imageVector = if (centerStageMode) Icons.Rounded.CloseFullscreen
+                                    else Icons.Rounded.OpenInFull,
+                                    contentDescription = "Toggle center mode",
+                                    tint = Color.White,
+                                )
+                            }
                         }
                         IconButton(onClick = onEnterPip) {
                             Icon(Icons.Rounded.PictureInPictureAlt, "PiP", tint = Color.White)
@@ -343,6 +408,7 @@ fun WatchOverlay(
                         }
                     }
 
+                    // Bottom seekbar + SponsorBlock markers + bottom-right FULLSCREEN button
                     val duration = nowPlaying.durationMs.coerceAtLeast(1L)
                     Column(
                         modifier = Modifier
@@ -382,373 +448,424 @@ fun WatchOverlay(
                             }
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = formatDuration(nowPlaying.positionMs).ifBlank { "0:00" },
+                                text = "${formatDuration(nowPlaying.positionMs).ifBlank { "0:00" }} / ${formatDuration(nowPlaying.durationMs).ifBlank { "0:00" }}",
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            Text(
-                                text = formatDuration(nowPlaying.durationMs).ifBlank { "0:00" },
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+                            Spacer(Modifier.weight(1f))
+                            // Bottom-right Landscape Fullscreen button!
+                            IconButton(
+                                onClick = { onFullscreenChange(!isFullscreen) },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                    contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Lower UI area: SWIPE DOWN HERE enters Portrait Center-Stage Mode (video centered, no comments/Up Next!)
-        var lowerSwipeAccum by remember { mutableFloatStateOf(0f) }
+        // Hidden completely in landscape fullscreen!
+        if (!isFullscreen) {
+            var lowerSwipeAccum by remember { mutableFloatStateOf(0f) }
 
-        AnimatedContent(
-            targetState = centerStageMode,
-            transitionSpec = { fadeIn() togetherWith fadeOut() },
-            modifier = (if (centerStageMode) Modifier.fillMaxWidth() else Modifier.weight(1f))
-                .background(containerBg)
-                .pointerInput(centerStageMode) {
-                    detectVerticalDragGestures(
-                        onDragStart = { lowerSwipeAccum = 0f },
-                        onDragEnd = {
-                            if (!centerStageMode && lowerSwipeAccum > 90f) {
-                                onCenterStageChange(true)
-                            } else if (centerStageMode && lowerSwipeAccum < -70f) {
-                                onCenterStageChange(false)
-                            }
-                            lowerSwipeAccum = 0f
-                        },
-                        onDragCancel = { lowerSwipeAccum = 0f },
-                        onVerticalDrag = { _, dragAmount ->
-                            lowerSwipeAccum += dragAmount
-                        },
-                    )
-                },
-            label = "watch_lower_content",
-        ) { centered ->
-            if (centered) {
-                val d = detail
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = d?.title ?: nowPlaying.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+            AnimatedContent(
+                targetState = centerStageMode,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                modifier = (if (centerStageMode) Modifier.fillMaxWidth() else Modifier.weight(1f))
+                    .background(containerBg)
+                    .nestedScroll(nestedScrollConnection)
+                    .pointerInput(centerStageMode) {
+                        detectVerticalDragGestures(
+                            onDragStart = { lowerSwipeAccum = 0f },
+                            onDragEnd = {
+                                if (!centerStageMode && lowerSwipeAccum > 80f) {
+                                    onCenterStageChange(true)
+                                } else if (centerStageMode && lowerSwipeAccum < -65f) {
+                                    onCenterStageChange(false)
+                                }
+                                lowerSwipeAccum = 0f
+                            },
+                            onDragCancel = { lowerSwipeAccum = 0f },
+                            onVerticalDrag = { _, dragAmount -> lowerSwipeAccum += dragAmount },
                         )
-                        Text(
-                            text = d?.author ?: nowPlaying.channelName,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFB8B8C2),
-                            maxLines = 1,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    FilledTonalButton(
-                        onClick = { onCenterStageChange(false) },
-                        shape = RoundedCornerShape(16.dp),
-                    ) { Text("Details") }
-                }
-            } else {
-                when {
-                    isLoading && detail == null -> {
-                        ExpressiveLoader(
-                            modifier = Modifier.fillMaxSize(),
-                            message = "Fetching streams from SmartTube...",
-                        )
-                    }
-
-                    errorMsg != null && detail == null -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize().padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                    },
+                label = "watch_lower_content",
+            ) { centered ->
+                if (centered) {
+                    val d = detail
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = errorMsg.orEmpty(),
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodyLarge,
+                                text = d?.title ?: nowPlaying.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = d?.author ?: nowPlaying.channelName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFB8B8C2),
+                                maxLines = 1,
                             )
                         }
+                        Spacer(Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = { onCenterStageChange(false) },
+                            shape = RoundedCornerShape(16.dp),
+                        ) { Text("Details") }
                     }
+                } else {
+                    when {
+                        isLoading && detail == null -> {
+                            ExpressiveLoader(
+                                modifier = Modifier.fillMaxSize(),
+                                message = "Loading video...",
+                            )
+                        }
 
-                    else -> {
-                        val d = detail ?: return@AnimatedContent
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 28.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            // Subtle pill drag handle hinting swipe-down for Center-Stage Mode
-                            item {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
+                        errorMsg != null && detail == null -> {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(24.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = errorMsg.orEmpty(),
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            val d = detail ?: return@AnimatedContent
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 28.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                // Explicit drag handle bar to pull down into Center-Stage Mode
+                                item {
                                     Box(
                                         modifier = Modifier
-                                            .size(width = 36.dp, height = 4.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(MaterialTheme.colorScheme.outlineVariant)
-                                    )
-                                }
-                            }
-
-                            item {
-                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                                    Text(
-                                        text = d.title,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        color = MaterialTheme.colorScheme.onBackground,
-                                        maxLines = if (descriptionExpanded) 10 else 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.clickable { descriptionExpanded = !descriptionExpanded },
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    val stats = listOfNotNull(d.viewCount, d.publishedDate).joinToString(" • ")
-                                    if (stats.isNotBlank()) {
-                                        Text(
-                                            text = stats,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-
-                            item {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.secondaryContainer)
-                                            .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                            .fillMaxWidth()
+                                            .padding(top = 8.dp, bottom = 2.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        if (!d.authorAvatarUrl.isNullOrBlank()) {
-                                            AsyncImage(
-                                                model = d.authorAvatarUrl,
-                                                contentDescription = d.author,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize(),
-                                            )
-                                        } else {
-                                            Text(
-                                                text = d.author.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
-                                    ) {
-                                        Text(
-                                            text = d.author.ifBlank { "Channel" },
-                                            style = MaterialTheme.typography.titleMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                        Box(
+                                            modifier = Modifier
+                                                .size(width = 40.dp, height = 4.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(MaterialTheme.colorScheme.outlineVariant)
                                         )
-                                        d.subscriberCount?.takeIf { it.isNotBlank() }?.let {
+                                    }
+                                }
+
+                                item {
+                                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                                        Text(
+                                            text = d.title,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                            maxLines = if (descriptionExpanded) 10 else 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.clickable { descriptionExpanded = !descriptionExpanded },
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        val stats = listOfNotNull(d.viewCount, d.publishedDate).joinToString(" • ")
+                                        if (stats.isNotBlank()) {
                                             Text(
-                                                text = it,
-                                                style = MaterialTheme.typography.labelSmall,
+                                                text = stats,
+                                                style = MaterialTheme.typography.bodyMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
                                     }
-                                    if (isSubscribed) {
-                                        FilledTonalButton(
-                                            onClick = {
-                                                isSubscribed = false
-                                                d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, false) } }
-                                            },
-                                            shape = RoundedCornerShape(18.dp),
-                                        ) { Text("Subscribed") }
-                                    } else {
-                                        Button(
-                                            onClick = {
-                                                isSubscribed = true
-                                                d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, true) } }
-                                            },
-                                            shape = RoundedCornerShape(18.dp),
-                                        ) { Text("Subscribe") }
-                                    }
                                 }
-                            }
 
-                            item {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.ThumbUp,
-                                            label = d.likeCount ?: "Like",
-                                            highlighted = isLiked,
-                                            onClick = {
-                                                val prev = isLiked
-                                                isLiked = !prev
-                                                scope.launch { repository.setLike(d.videoId, true, prev) }
-                                            },
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.ThumbDown,
-                                            label = d.dislikeCount ?: "Dislike",
-                                            onClick = {
-                                                isLiked = false
-                                                scope.launch { repository.setLike(d.videoId, false, false) }
-                                            },
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.AutoMirrored.Rounded.Comment,
-                                            label = "Comments",
-                                            onClick = { showCommentsSheet = true },
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.Tune,
-                                            label = nowPlaying.activeQualityLabel,
-                                            onClick = { showQualitySheet = true },
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.Speed,
-                                            label = "${nowPlaying.speed}x",
-                                            onClick = { showSpeedSheet = true },
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.PictureInPictureAlt,
-                                            label = "PiP",
-                                            onClick = onEnterPip,
-                                        )
-                                    }
-                                    item {
-                                        ActionPill(
-                                            icon = Icons.Rounded.Share,
-                                            label = "Share",
-                                            onClick = {
-                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, "https://youtu.be/${d.videoId}")
-                                                }
-                                                context.startActivity(Intent.createChooser(shareIntent, "Share video"))
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (d.chapters.isNotEmpty()) {
                                 item {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.secondaryContainer)
+                                                .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (!d.authorAvatarUrl.isNullOrBlank()) {
+                                                AsyncImage(
+                                                    model = d.authorAvatarUrl,
+                                                    contentDescription = d.author,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = d.author.firstOrNull()?.uppercaseChar()?.toString() ?: "C",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { d.channelId?.let { onChannelClick(it, d.author) } },
+                                        ) {
+                                            Text(
+                                                text = d.author.ifBlank { "Channel" },
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            d.subscriberCount?.takeIf { it.isNotBlank() }?.let {
+                                                Text(
+                                                    text = it,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        if (isSubscribed) {
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    isSubscribed = false
+                                                    d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, false) } }
+                                                },
+                                                shape = RoundedCornerShape(18.dp),
+                                            ) { Text("Subscribed") }
+                                        } else {
+                                            Button(
+                                                onClick = {
+                                                    isSubscribed = true
+                                                    d.channelId?.let { cid -> scope.launch { repository.setSubscribe(cid, true) } }
+                                                },
+                                                shape = RoundedCornerShape(18.dp),
+                                            ) { Text("Subscribe") }
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    // Live optimistic Like count adjustment (+1 / -1)
+                                    val delta = when {
+                                        isLiked && !initialLiked -> 1
+                                        !isLiked && initialLiked -> -1
+                                        else -> 0
+                                    }
+                                    val likeLabel = adjustLikeCount(d.likeCount, delta)
+
                                     LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        items(d.chapters) { ch ->
-                                            Surface(
-                                                shape = RoundedCornerShape(14.dp),
-                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                modifier = Modifier.clickable { playback.seekTo(ch.startMs) },
-                                            ) {
-                                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                                    Text(
-                                                        text = formatDuration(ch.startMs),
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                    )
-                                                    Text(
-                                                        text = ch.title,
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                        maxLines = 1,
-                                                    )
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.ThumbUp,
+                                                label = likeLabel,
+                                                highlighted = isLiked,
+                                                onClick = {
+                                                    val prev = isLiked
+                                                    isLiked = !prev
+                                                    scope.launch { repository.setLike(d.videoId, true, prev) }
+                                                },
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.ThumbDown,
+                                                label = d.dislikeCount ?: "Dislike",
+                                                onClick = {
+                                                    isLiked = false
+                                                    scope.launch { repository.setLike(d.videoId, false, false) }
+                                                },
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.AutoMirrored.Rounded.Comment,
+                                                label = "Comments",
+                                                onClick = { showCommentsSheet = true },
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.Tune,
+                                                label = nowPlaying.activeQualityLabel,
+                                                onClick = { showQualitySheet = true },
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.Speed,
+                                                label = "${nowPlaying.speed}x",
+                                                onClick = { showSpeedSheet = true },
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.PictureInPictureAlt,
+                                                label = "PiP",
+                                                onClick = onEnterPip,
+                                            )
+                                        }
+                                        item {
+                                            ActionPill(
+                                                icon = Icons.Rounded.Share,
+                                                label = "Share",
+                                                onClick = {
+                                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_TEXT, "https://youtu.be/${d.videoId}")
+                                                    }
+                                                    context.startActivity(Intent.createChooser(shareIntent, "Share video"))
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (d.chapters.isNotEmpty()) {
+                                    item {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 16.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            items(d.chapters) { ch ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(14.dp),
+                                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                    modifier = Modifier.clickable { playback.seekTo(ch.startMs) },
+                                                ) {
+                                                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                                        Text(
+                                                            text = formatDuration(ch.startMs),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                        )
+                                                        Text(
+                                                            text = ch.title,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            if (descriptionExpanded && d.description.isNotBlank()) {
-                                item {
-                                    Surface(
-                                        shape = RoundedCornerShape(20.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                                    ) {
-                                        Text(
-                                            text = d.description,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(14.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (!d.commentsKey.isNullOrBlank()) {
-                                item {
-                                    Surface(
-                                        shape = RoundedCornerShape(20.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp)
-                                            .clickable { showCommentsSheet = true },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                if (descriptionExpanded && d.description.isNotBlank()) {
+                                    item {
+                                        Surface(
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                         ) {
-                                            Icon(
-                                                Icons.AutoMirrored.Rounded.Comment,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(20.dp),
+                                            Text(
+                                                text = d.description,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(14.dp),
                                             )
-                                            Spacer(Modifier.width(10.dp))
-                                            Text("Comments & replies", style = MaterialTheme.typography.titleMedium)
-                                            Spacer(Modifier.weight(1f))
-                                            Text("Open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                         }
                                     }
                                 }
-                            }
 
-                            if (d.suggestions.isNotEmpty()) {
-                                item {
-                                    Text(
-                                        text = "Up next",
-                                        style = MaterialTheme.typography.titleLarge,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                                    )
+                                // Comments preview card — automatically displays the TOP COMMENT!
+                                if (!d.commentsKey.isNullOrBlank()) {
+                                    item {
+                                        Surface(
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp)
+                                                .clickable { showCommentsSheet = true },
+                                        ) {
+                                            Column(modifier = Modifier.padding(14.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(
+                                                        Icons.AutoMirrored.Rounded.Comment,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Text("Comments", style = MaterialTheme.typography.titleMedium)
+                                                    Spacer(Modifier.weight(1f))
+                                                    Text(
+                                                        "View all",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                }
+                                                val top = d.firstComment
+                                                if (top != null) {
+                                                    Spacer(Modifier.height(10.dp))
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(28.dp)
+                                                                .clip(CircleShape)
+                                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                                        ) {
+                                                            AsyncImage(
+                                                                model = top.authorPhoto,
+                                                                contentDescription = top.authorName,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize(),
+                                                            )
+                                                        }
+                                                        Spacer(Modifier.width(10.dp))
+                                                        Text(
+                                                            text = top.message,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                itemsIndexed(d.suggestions, key = { i, v -> "sug-${v.id}-$i" }) { _, sug ->
-                                    CompactVideoRow(video = sug, onClick = { onVideoClick(sug) })
+
+                                if (d.suggestions.isNotEmpty()) {
+                                    item {
+                                        Text(
+                                            text = "Up next",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                    itemsIndexed(d.suggestions, key = { i, v -> "sug-${v.id}-$i" }) { _, sug ->
+                                        CompactVideoRow(video = sug, onClick = { onVideoClick(sug) })
+                                    }
                                 }
                             }
                         }
@@ -765,7 +882,11 @@ fun WatchOverlay(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         ) {
-            CommentsSheetContent(commentsKey = detail?.commentsKey, repository = repository)
+            CommentsSheetContent(
+                commentsKey = detail?.commentsKey,
+                repository = repository,
+                modifier = Modifier.height(520.dp),
+            )
         }
     }
 
@@ -848,6 +969,16 @@ fun WatchOverlay(
     }
 }
 
+private fun adjustLikeCount(raw: String?, delta: Int): String {
+    if (raw.isNullOrBlank()) return if (delta > 0) "1" else "Like"
+    val clean = raw.replace(",", "").trim()
+    val numeric = clean.toLongOrNull()
+    if (numeric != null) {
+        return (numeric + delta).coerceAtLeast(0L).toString()
+    }
+    return raw
+}
+
 @Composable
 private fun ActionPill(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -879,126 +1010,6 @@ private fun ActionPill(
                 color = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer
                 else MaterialTheme.colorScheme.onSurface,
             )
-        }
-    }
-}
-
-@Composable
-private fun CommentsSheetContent(
-    commentsKey: String?,
-    repository: YouTubeRepository,
-) {
-    val scope = rememberCoroutineScope()
-    var comments by remember(commentsKey) { mutableStateOf<List<CommentData>>(emptyList()) }
-    var nextKey by remember(commentsKey) { mutableStateOf<String?>(null) }
-    var isLoading by remember(commentsKey) { mutableStateOf(true) }
-    var repliesMap by remember { mutableStateOf<Map<String, List<CommentData>>>(emptyMap()) }
-
-    LaunchedEffect(commentsKey) {
-        if (commentsKey.isNullOrBlank()) {
-            isLoading = false
-            return@LaunchedEffect
-        }
-        isLoading = true
-        val page = repository.getComments(commentsKey)
-        comments = page.comments
-        nextKey = page.nextKey
-        isLoading = false
-    }
-
-    Column(modifier = Modifier.fillMaxWidth().height(520.dp).padding(horizontal = 16.dp)) {
-        Text("Comments", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 10.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (isLoading) {
-            ExpressiveLoader(modifier = Modifier.fillMaxSize(), message = "Loading comments...")
-        } else if (comments.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No comments yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                itemsIndexed(comments, key = { i, c -> "${c.id}-$i" }) { _, c ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(verticalAlignment = Alignment.Top) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                            ) {
-                                AsyncImage(
-                                    model = c.authorPhoto,
-                                    contentDescription = c.authorName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = listOfNotNull(c.authorName, c.publishedDate).joinToString(" • "),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(text = c.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-                                if (!c.nestedCommentsKey.isNullOrBlank()) {
-                                    TextButton(
-                                        onClick = {
-                                            val rKey = c.nestedCommentsKey ?: return@TextButton
-                                            scope.launch {
-                                                val rep = repository.getComments(rKey)
-                                                repliesMap = repliesMap + (c.id to rep.comments)
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = c.replyCount?.let { "$it replies" } ?: "View replies",
-                                            style = MaterialTheme.typography.labelMedium,
-                                        )
-                                    }
-                                }
-                                repliesMap[c.id]?.forEach { r ->
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainer,
-                                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    ) {
-                                        Column(modifier = Modifier.padding(10.dp)) {
-                                            Text(
-                                                text = listOfNotNull(r.authorName, r.publishedDate).joinToString(" • "),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                            Text(text = r.message, style = MaterialTheme.typography.bodySmall)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (nextKey != null) {
-                    item {
-                        TextButton(
-                            onClick = {
-                                val k = nextKey ?: return@TextButton
-                                scope.launch {
-                                    val more = repository.getComments(k)
-                                    comments = comments + more.comments
-                                    nextKey = more.nextKey
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Load more comments") }
-                    }
-                }
-            }
         }
     }
 }

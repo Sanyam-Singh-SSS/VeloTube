@@ -171,6 +171,8 @@ fun ShortsScreen(
     val initialPage = cache.lastShortIndex.coerceIn(0, (shorts.size - 1).coerceAtLeast(0))
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { shorts.size })
     var isPaused by remember { mutableStateOf(false) }
+    var showShortComments by remember { mutableStateOf(false) }
+    var commentsVideoId by remember { mutableStateOf<String?>(null) }
 
     // Pre-resolve stream URLs for the next 3 Shorts (no extra hardware decoder instances!)
     fun preloadUpcomingUrls(currentIndex: Int) {
@@ -360,26 +362,19 @@ fun ShortsScreen(
                         )
                         ShortActionPill(
                             icon = Icons.Rounded.ThumbUp,
-                            label = "Watch",
+                            label = "Like",
                             onClick = {
-                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
-                                onOpenFullPlayer(item)
+                                scope.launch {
+                                    repository.setLike(item.id, like = true, currentlyLiked = false)
+                                }
                             },
                         )
                         ShortActionPill(
                             icon = Icons.AutoMirrored.Rounded.Comment,
                             label = "Comments",
                             onClick = {
-                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
-                                onOpenFullPlayer(item)
-                            },
-                        )
-                        ShortActionPill(
-                            icon = Icons.Rounded.OpenInFull,
-                            label = "Full",
-                            onClick = {
-                                cache.lastShortPositionMs = shortsPlayer.currentPosition.coerceAtLeast(0L)
-                                onOpenFullPlayer(item)
+                                commentsVideoId = item.id
+                                showShortComments = true
                             },
                         )
                     }
@@ -398,6 +393,105 @@ fun ShortsScreen(
                 .statusBarsPadding()
                 .padding(14.dp),
         )
+
+        // In-place animated Comments overlay (~half screen) while the Short keeps playing!
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showShortComments,
+            enter = androidx.compose.animation.slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = androidx.compose.animation.core.spring(
+                    dampingRatio = 0.80f,
+                    stiffness = 380f,
+                ),
+            ) + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = androidx.compose.animation.core.spring(stiffness = 420f),
+            ) + androidx.compose.animation.fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            ShortCommentsDrawer(
+                videoId = commentsVideoId,
+                repository = repository,
+                cache = cache,
+                onDismiss = { showShortComments = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShortCommentsDrawer(
+    videoId: String?,
+    repository: YouTubeRepository,
+    cache: AppStateCache,
+    onDismiss: () -> Unit,
+) {
+    var commentsKey by remember(videoId) { mutableStateOf<String?>(null) }
+    var keyLoading by remember(videoId) { mutableStateOf(true) }
+
+    LaunchedEffect(videoId) {
+        if (videoId.isNullOrBlank()) {
+            keyLoading = false
+            return@LaunchedEffect
+        }
+        keyLoading = true
+        val cached = cache.videoDetails[videoId]
+        if (cached != null) {
+            commentsKey = cached.commentsKey
+        } else {
+            val detail = runCatching { repository.loadVideoDetail(videoId) }.getOrNull()
+            if (detail != null) {
+                cache.videoDetails[videoId] = detail
+                commentsKey = detail.commentsKey
+            }
+        }
+        keyLoading = false
+    }
+
+    Surface(
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(420.dp)
+            .navigationBarsPadding(),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+                )
+                Text(
+                    text = "Close",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+            if (keyLoading) {
+                ExpressiveLoader(modifier = Modifier.fillMaxSize(), message = "Loading comments...")
+            } else {
+                app.velotube.android.ui.components.CommentsSheetContent(
+                    commentsKey = commentsKey,
+                    repository = repository,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 

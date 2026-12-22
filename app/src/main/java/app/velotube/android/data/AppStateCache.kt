@@ -40,6 +40,9 @@ class AppStateCache {
     // Channel logo cache (populated from Subscriptions, VideoDetail, and Channel loads)
     val channelAvatars = ConcurrentHashMap<String, String>()
 
+    // Cached VideoDetail objects so reopening a minimized video never reloads/restarts playback
+    val videoDetails = ConcurrentHashMap<String, VideoDetail>()
+
     fun clearAccountData() {
         homeSections.clear()
         subsChannels = emptyList()

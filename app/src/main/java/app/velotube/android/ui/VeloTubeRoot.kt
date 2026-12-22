@@ -6,12 +6,11 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -23,19 +22,22 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
@@ -78,6 +80,7 @@ fun VeloTubeRoot(
     isInPipMode: Boolean,
     initialVideoId: String?,
     onEnterPip: () -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
 ) {
     val settings by preferencesStore.state.collectAsState()
     val nowPlaying by playback.state.collectAsState()
@@ -89,6 +92,8 @@ fun VeloTubeRoot(
 
     var watchExpanded by remember { mutableStateOf(false) }
     var centerStageMode by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var watchDragY by remember { mutableFloatStateOf(0f) }
     var activeWatchId by remember { mutableStateOf<String?>(null) }
     var activeWatchCard by remember { mutableStateOf<VideoCard?>(null) }
 
@@ -98,18 +103,47 @@ fun VeloTubeRoot(
     var isSignedIn by remember { mutableStateOf(false) }
 
     fun refreshAccounts() {
-        isSignedIn = repository.isSignedIn()
-        accounts = repository.getAccounts()
+        val signed = repository.isSignedIn()
+        val accs = repository.getAccounts()
+        isSignedIn = signed
+        accounts = accs
     }
 
+    // Fix: GlobalPreferences loads saved Google account asynchronously on cold start!
+    // Listen for account changes AND re-check shortly after startup so Subs & Library stay signed in.
     LaunchedEffect(Unit) {
         refreshAccounts()
+        repository.addOnAccountChangeListener {
+            refreshAccounts()
+        }
         if (!initialVideoId.isNullOrBlank()) {
             activeWatchId = initialVideoId
             activeWatchCard = null
             centerStageMode = false
             watchExpanded = true
         }
+        listOf(250L, 800L, 1800L).forEach { wait ->
+            delay(wait)
+            val before = isSignedIn
+            refreshAccounts()
+            if (!before && isSignedIn) {
+                cache.subsLoaded = false
+                cache.libraryLoaded = false
+                refreshKey++
+            }
+        }
+    }
+
+    // Also refresh account state whenever switching to Subs or Library
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == VeloTab.SUBS || selectedTab == VeloTab.LIBRARY) {
+            refreshAccounts()
+        }
+    }
+
+    // Sync Activity orientation & immersive bars with isFullscreen
+    LaunchedEffect(isFullscreen) {
+        onFullscreenChange(isFullscreen)
     }
 
     LaunchedEffect(playback.player, settings.sponsorBlockEnabled) {
@@ -121,6 +155,7 @@ fun VeloTubeRoot(
 
     BackHandler(enabled = watchExpanded || overlay != OverlayRoute.None || selectedTab != VeloTab.HOME) {
         when {
+            watchExpanded && isFullscreen -> isFullscreen = false
             watchExpanded && centerStageMode -> centerStageMode = false
             watchExpanded -> watchExpanded = false
             overlay != OverlayRoute.None -> overlay = OverlayRoute.None
@@ -128,16 +163,17 @@ fun VeloTubeRoot(
         }
     }
 
-    // Route Shorts (from Search, Home, Subs, Channel) straight into the Shorts player!
+    // Route Shorts (from Search, Home, Subs, Channel) straight into the Shorts player
     val openVideo: (VideoCard) -> Unit = { card ->
         when {
             card.isChannel -> {
+                isFullscreen = false
                 watchExpanded = false
                 overlay = OverlayRoute.Channel(card.channelId ?: card.id, card.title)
             }
 
             card.isShorts -> {
-                // Stop normal Watch player safely before switching into Shorts
+                isFullscreen = false
                 if (nowPlaying.videoId != null) playback.stop()
                 watchExpanded = false
                 val existingIdx = cache.shortsList.indexOfFirst { it.id == card.id }
@@ -156,12 +192,15 @@ fun VeloTubeRoot(
                 activeWatchId = card.id
                 activeWatchCard = card
                 centerStageMode = false
+                isFullscreen = false
+                watchDragY = 0f
                 watchExpanded = true
             }
         }
     }
 
     val openChannel: (String, String) -> Unit = { cid, name ->
+        isFullscreen = false
         watchExpanded = false
         overlay = OverlayRoute.Channel(cid, name)
     }
@@ -174,21 +213,39 @@ fun VeloTubeRoot(
     val selectedAccount = accounts.firstOrNull { it.isSelected } ?: accounts.firstOrNull()
     val bottomChromeHeight = if (nowPlaying.videoId != null) 152.dp else 86.dp
 
-    // Determine single persistent PlayerView visibility (ALWAYS MOUNTED — zero Surface swapping!)
-    val showVideoSurface = isInPipMode || (watchExpanded && activeWatchId != null)
-    val surfaceAlpha by animateFloatAsState(
-        targetValue = if (showVideoSurface) 1f else 0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "root_surface_alpha",
+    // LOCKSTEP SHARED ANIMATION VALUES for BOTH the persistent PlayerView AND WatchOverlay!
+    // Video NEVER freezes at the top while controls animate down!
+    val showWatch = watchExpanded && activeWatchId != null
+    val expandProgress by animateFloatAsState(
+        targetValue = if (isInPipMode || showWatch) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
+        label = "watch_expand_progress",
     )
+    val smoothDragY by animateFloatAsState(
+        targetValue = if (showWatch && !isInPipMode && !isFullscreen) watchDragY else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "watch_drag_smooth",
+    )
+    val watchScale = if (isInPipMode || isFullscreen) {
+        1f
+    } else {
+        (0.84f + 0.16f * expandProgress) * (1f - (smoothDragY / 2400f)).coerceIn(0.88f, 1f)
+    }
+    val watchCorner by animateDpAsState(
+        targetValue = if (isInPipMode || isFullscreen) 0.dp
+        else if (smoothDragY > 12f || expandProgress < 0.98f) 28.dp else 0.dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "watch_corner",
+    )
+    val isSurfaceVisible = isInPipMode || expandProgress > 0.02f
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (isInPipMode) Color.Black else MaterialTheme.colorScheme.background),
+            .background(if (isInPipMode || isFullscreen) Color.Black else MaterialTheme.colorScheme.background),
     ) {
-        // Primary Content Layer (hidden visually in PiP mode)
-        if (!isInPipMode) {
+        // 1. Primary Content Layer (hidden visually in PiP or Fullscreen)
+        if (!isInPipMode && !isFullscreen) {
             when (val current = overlay) {
                 is OverlayRoute.Search -> {
                     SearchScreen(
@@ -250,6 +307,7 @@ fun VeloTubeRoot(
                                     activeWatchId = card.id
                                     activeWatchCard = card
                                     centerStageMode = false
+                                    watchDragY = 0f
                                     watchExpanded = true
                                 },
                                 onChannelClick = openChannel,
@@ -330,11 +388,13 @@ fun VeloTubeRoot(
                             onOpen = {
                                 nowPlaying.videoId?.let {
                                     activeWatchId = it
+                                    watchDragY = 0f
                                     watchExpanded = true
                                 }
                             },
                             onTogglePlay = { playback.togglePlayPause() },
                             onClose = {
+                                isFullscreen = false
                                 watchExpanded = false
                                 playback.stop()
                             },
@@ -352,80 +412,83 @@ fun VeloTubeRoot(
             }
         }
 
-        // SINGLE PERSISTENT VIDEO SURFACE AT ROOT LEVEL (OMX.qcom SAFE!)
-        // NEVER unmounted during Minimize, Portrait <-> Center-Stage, PiP, or Video Switching!
-        val surfaceBgModifier = when {
-            isInPipMode -> Modifier.fillMaxSize().background(Color.Black)
-            watchExpanded && centerStageMode -> Modifier.fillMaxSize().background(Color.Black).statusBarsPadding()
-            watchExpanded -> Modifier.fillMaxWidth().statusBarsPadding().aspectRatio(16f / 9f).background(Color.Black)
-            else -> Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+        // 2. SINGLE PERSISTENT VIDEO SURFACE AT ROOT LEVEL (OMX.qcom SAFE!)
+        // Moves, scales, and fades in 1:1 LOCKSTEP with WatchOverlay — zero ghost video stuck at top!
+        val surfaceSizeModifier = when {
+            isInPipMode || isFullscreen -> Modifier.fillMaxSize().background(Color.Black)
+            centerStageMode -> Modifier.fillMaxSize().background(Color.Black).statusBarsPadding()
+            else -> Modifier.fillMaxWidth().statusBarsPadding().aspectRatio(16f / 9f).background(Color.Black)
         }
 
         Box(
-            modifier = surfaceBgModifier
-                .alpha(surfaceAlpha)
-                .zIndex(if (showVideoSurface) 1f else -1f),
-            contentAlignment = Alignment.Center,
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        keepScreenOn = true
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        player = playback.player
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(if (isSurfaceVisible) 1f else -1f)
+                .graphicsLayer {
+                    if (!isInPipMode) {
+                        translationY = (1f - expandProgress) * size.height * 0.85f + smoothDragY
+                        scaleX = watchScale
+                        scaleY = watchScale
+                        alpha = expandProgress
                     }
-                },
-                update = { view ->
-                    if (view.player !== playback.player) {
-                        view.player = playback.player
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // Watch Controls & Metadata Overlay layered directly on top of the persistent PlayerView
-        if (!isInPipMode) {
-            AnimatedVisibility(
-                visible = watchExpanded && activeWatchId != null,
-                modifier = Modifier.zIndex(2f),
-                enter = slideInVertically(
-                    initialOffsetY = { it },
-                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
-                ) + scaleIn(
-                    initialScale = 0.92f,
-                    animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
-                ) + fadeIn(spring(stiffness = Spring.StiffnessMedium)),
-                exit = slideOutVertically(
-                    targetOffsetY = { (it * 0.85f).toInt() },
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                ) + scaleOut(
-                    targetScale = 0.84f,
-                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                ) + fadeOut(spring(stiffness = Spring.StiffnessMedium)),
-            ) {
-                val wId = activeWatchId
-                if (wId != null) {
-                    WatchOverlay(
-                        videoId = wId,
-                        fallbackCard = activeWatchCard,
-                        repository = repository,
-                        cache = cache,
-                        playback = playback,
-                        nowPlaying = nowPlaying,
-                        centerStageMode = centerStageMode,
-                        onCenterStageChange = { centerStageMode = it },
-                        onMinimize = { watchExpanded = false },
-                        onEnterPip = onEnterPip,
-                        onVideoClick = openVideo,
-                        onChannelClick = openChannel,
-                    )
                 }
+                .clip(RoundedCornerShape(watchCorner))
+                .background(
+                    if (isInPipMode || isFullscreen || centerStageMode) Color.Black
+                    else if (isSurfaceVisible) MaterialTheme.colorScheme.background
+                    else Color.Transparent
+                ),
+        ) {
+            Box(
+                modifier = surfaceSizeModifier,
+                contentAlignment = Alignment.Center,
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            keepScreenOn = true
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            player = playback.player
+                        }
+                    },
+                    update = { view ->
+                        if (view.player !== playback.player) {
+                            view.player = playback.player
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // Watch Controls & Details layered INSIDE the exact same transformed container!
+            val wId = activeWatchId
+            if (!isInPipMode && isSurfaceVisible && wId != null) {
+                WatchOverlay(
+                    videoId = wId,
+                    fallbackCard = activeWatchCard,
+                    repository = repository,
+                    cache = cache,
+                    playback = playback,
+                    nowPlaying = nowPlaying,
+                    centerStageMode = centerStageMode,
+                    isFullscreen = isFullscreen,
+                    onCenterStageChange = { centerStageMode = it },
+                    onFullscreenChange = { isFullscreen = it },
+                    onDragYChange = { watchDragY = it },
+                    onMinimize = {
+                        isFullscreen = false
+                        watchDragY = 0f
+                        watchExpanded = false
+                    },
+                    onEnterPip = onEnterPip,
+                    onVideoClick = openVideo,
+                    onChannelClick = openChannel,
+                )
             }
         }
     }
